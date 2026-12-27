@@ -1,11 +1,11 @@
 {
   "name": "steckwerk",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/panel.js --bundle --minify --format=esm --target=es2022 --loader:.css=text --legal-comments=linked --outfile=custom_components/steckwerk/frontend/panel.js && cp -r node_modules/blockly/media custom_components/steckwerk/frontend/",
+    "build": "esbuild src/panel.js --bundle --minify --format=esm --target=es2022 --loader:.css=text --loader:.svg=dataurl --legal-comments=linked --outfile=custom_components/steckwerk/frontend/panel.js && cp -r node_modules/blockly/media custom_components/steckwerk/frontend/",
     "test": "esbuild tests/*.test.js --bundle --platform=node --external:jsdom --outdir=.cache/test --out-extension:.js=.cjs --log-level=warning && node --test .cache/test/*.cjs"
   },
   "dependencies": {

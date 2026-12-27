@@ -1,3 +1,5 @@
+<img src="custom_components/steckwerk/brand/icon.png" alt="" width="96">
+
 # Steckwerk
 
 Automationen aus Blöcken für Home Assistant, ähnlich wie Blockly in ioBroker. Beim Speichern entstehen normale Home-Assistant-Automationen. Sie laufen auch ohne den Editor weiter.
@@ -5,12 +7,16 @@ Automationen aus Blöcken für Home Assistant, ähnlich wie Blockly in ioBroker.
 ![Steckwerk in Home Assistant](screenshot.png)
 
 ## Was geht
-- **Auslöser:** Zustand, Messwert, Uhrzeit, Intervall, Sonne, Start von Home Assistant
+- **Beispiele** zum Loslegen, zum Beispiel Licht bei Bewegung oder Rollläden morgens und abends
+- **Auslöser:** Zustand, Messwert, Uhrzeit, Uhrzeit aus einem Helfer, Intervall, Sonne, Start von Home Assistant oder jede Bedingung
+- **Ausgelöst durch:** je nach Auslöser etwas anderes tun
 - **Logik:** falls / sonst falls / sonst, und/oder/nicht, Vergleiche
 - **Schleifen:** wiederhole, solange/bis, zählen
 - **Werte, Text und Variablen:** Messwerte lesen, rechnen, runden, Texte zusammensetzen
-- **Aktionen:** Licht, Schalter, Rollladen, Heizung, Helfer, Szenen, Skripte, Nachrichten und jede andere HA-Aktion
+- **Aktionen:** Licht, Schalter, Rollladen, Heizung, Helfer, Szenen, Skripte, Nachrichten und jede andere HA-Aktion, auch für ganze Bereiche
+- **Warten und Ablauf:** auf Zeit, Zustand oder Ereignis warten, mehreres gleichzeitig ausführen
 - **Vorhandene Automationen öffnen:** auch solche, die im HA-Editor oder als YAML entstanden sind
+- **Duplizieren, als Datei sichern und laden:** im Menü ⋮ der Übersicht
 - **Funktionen:** Schritte einmal zusammenstecken und mehrfach benutzen, auch mit Parametern
 - **Am Handy bedienbar:** Blockleiste unten, Zoomen mit zwei Fingern
 - **Testlauf (▶) und Ablauf:** zeigt Schritt für Schritt, welche Blöcke gelaufen sind und welche Werte die Variablen hatten
@@ -33,6 +39,7 @@ In der `configuration.yaml` muss `automation: !include automations.yaml` stehen.
 
 ## Gut zu wissen
 - Ein Testlauf schaltet echte Geräte. Er überspringt nur den Auslöser.
+- „ausgelöst durch“ ist beim Testlauf nie erfüllt, weil es dabei keinen Auslöser gibt.
 - Variablen gelten für einen Durchlauf und starten bei 0. Für dauerhafte Werte in Home Assistant einen Helfer (Zahl oder Text) anlegen und mit „setze Helfer“ beschreiben.
 - Mit offenen Fehlern wird nur ein Entwurf gespeichert. Eine schon laufende Version bleibt unverändert.
 - Beim Öffnen einer vorhandenen Automation ändert sich in Home Assistant nichts, erst beim Speichern. Schritte ohne passenden Block bleiben unverändert als YAML-Block erhalten. YAML-Kommentare (`#`) gehen beim Speichern verloren, wie auch im HA-Editor.

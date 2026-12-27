@@ -1,7 +1,7 @@
 """Konstanten von Steckwerk."""
 
 DOMAIN = "steckwerk"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 PANEL_URL = "steckwerk"
 STATIC_URL = "/steckwerk_static"
 STORAGE_KEY = DOMAIN

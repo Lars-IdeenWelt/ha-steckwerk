@@ -73,13 +73,23 @@ export const textDialog = (title, hint, value, check) => new Promise((resolve) =
   area.focus();
 });
 
+/** Auswahl aus wenigen Möglichkeiten; items: {label, sub, value}. */
+export const menu = (title, items) => new Promise((resolve) => {
+  const dlg = open([
+    el('h2', {textContent: title}),
+    ...items.map((i) => el('button', {className: 'be-row', onclick: () => dlg.finish(i.value)},
+      el('span', {className: 'be-main'}, el('span', {textContent: i.label}), i.sub ? el('small', {textContent: i.sub}) : null))),
+    el('div', {className: 'be-buttons'}, el('button', {textContent: 'Abbrechen', onclick: () => dlg.close()})),
+  ], resolve);
+});
+
 const MAX = 100;
 
 /** Mit multi lassen sich über die Kästchen mehrere Einträge wählen; Ergebnis mit Komma getrennt. */
 export const pick = ({title, items, custom, value, multi}) => new Promise((resolve) => {
   let group = null;
   const chosen = new Set(multi && value.includes(',') ? value.split(',') : []);
-  items.sort((a, b) => a.label.localeCompare(b.label, 'de'));
+  items.sort((a, b) => !!b.first - !!a.first || a.label.localeCompare(b.label, 'de'));
   const groups = [...new Set(items.map((i) => i.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'de'));
   const list = el('div', {className: 'be-list'});
   const chips = el('div', {className: 'be-chips'});

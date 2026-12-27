@@ -111,7 +111,7 @@ actions:
   - {wait_for_trigger: [{trigger: state, entity_id: a.b}], timeout: 30}
   - {stop: Fertig, error: true}
 trigger_variables: {q: 1}
-initial_state: true`, 10);
+initial_state: true`, 5);
   assert.equal(r.back.description, 'Meine Notiz');
   assert.equal(r.back.initial_state, true);
   assert.equal(r.back.actions[1].alias, 'Kurz warten');
@@ -130,4 +130,32 @@ test('Variablen, die sich nur in Groß-/Kleinschreibung unterscheiden', () => {
 test('eigene Automationen überstehen den Weg hin und zurück', () => {
   const again = imp(`{alias: X, triggers: [{trigger: time, at: '07:00:00'}], actions: [{variables: {v_i: 0, v_s: 0}}, {repeat: {count: 3, sequence: [{variables: {v_i: '{{ 1 + (repeat.index - 1) * 1 }}'}}]}}]}`);
   assert.ok(!('v_v_i' in again.back.actions[0].variables));
+});
+
+test('Blöcke aus Version 4', () => {
+  const r = imp(`
+alias: Neu
+triggers:
+  - {trigger: state, entity_id: [a.b, a.c], to: 'on', id: knopf}
+  - {trigger: time, at: ['07:00:00', input_datetime.wecker], id: 5}
+  - {trigger: template, value_template: "{{ states('sensor.x') | int > 3 }}", for: {minutes: 2}}
+conditions:
+  - {condition: trigger, id: [knopf, '5']}
+actions:
+  - if: [{condition: trigger, id: knopf}]
+    then: [{action: light.turn_off, target: {area_id: flur}}]
+  - {action: light.turn_on, target: {area_id: [flur, bad], entity_id: light.x}, data: {brightness_pct: 20}}
+  - {action: cover.open_cover, target: {area_id: flur}}
+  - parallel:
+      - {action: light.toggle, target: {entity_id: light.x}}
+      - sequence: [{delay: 1}, {delay: 2}]
+      - {delay: 3}
+  - {wait_for_trigger: [{trigger: state, entity_id: a.b, to: 'off'}], timeout: 30, continue_on_timeout: false}
+  - {wait_template: "{{ is_state('a.b', 'off') }}", timeout: 30, continue_on_timeout: false}`);
+  assert.deepEqual(r.back.triggers.map((t) => t.id), ['knopf', 'knopf', '5', '5', undefined]);
+});
+
+test('Kennung eines YAML-Auslösers, Vorlagen als Ziel', () => {
+  const r = imp(`{alias: Y, triggers: [{trigger: mqtt, topic: a, id: m}], actions: [{if: [{condition: trigger, id: m}], then: [{action: light.turn_on, target: {entity_id: '{{ x }}'}}]}]}`, 2);
+  assert.ok(r.types.includes('ha_c_trigger'));
 });

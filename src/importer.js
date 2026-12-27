@@ -61,7 +61,8 @@ function trigger(raw) {
   }
   map(t, 'for', secs);
   if (t.for === 0) delete t.for;
-  map(t, 'at', (v) => clock(single(v)));
+  map(t, 'at', single);
+  map(t, 'id', String);
   map(t, 'above', number);
   map(t, 'below', number);
   map(t, 'to', single);
@@ -73,6 +74,7 @@ function trigger(raw) {
   }
   // Mehrere Geräte in einem Auslöser wirken wie ein Auslöser je Gerät
   if (['state', 'numeric_state'].includes(t.trigger) && Array.isArray(t.entity_id)) return t.entity_id.map((entity_id) => ({...t, entity_id}));
+  if (t.trigger === 'time') return list(t.at).map((at) => ({...t, at: clock(at)}));
   return [t];
 }
 
@@ -101,6 +103,11 @@ function condition(raw) {
   const split = (...parts) => condition(group('and', parts));
   if (['state', 'numeric_state'].includes(kind) && Array.isArray(c.entity_id) && !c.match && !c.alias) {
     return split(...c.entity_id.map((entity_id) => ({...c, entity_id})));
+  }
+  if (kind === 'trigger') {
+    const all = list(c.id).map(String);
+    if (all.length > 1 && !c.alias) return condition(group('or', all.map((id) => ({...c, id}))));
+    c.id = single(all);
   }
   if (kind === 'numeric_state' && 'above' in c && 'below' in c && !c.alias) return split(without(c, 'below'), without(c, 'above'));
   if (kind === 'time') {
@@ -135,6 +142,7 @@ function action(raw) {
       const ids = typeof a.target.entity_id === 'string' && !a.target.entity_id.includes('{') ? a.target.entity_id.split(',').map((s) => s.trim()) : a.target.entity_id;
       a.target = {...a.target, entity_id: single(ids)};
     }
+    if (a.target?.area_id !== undefined) a.target = {...a.target, area_id: single(a.target.area_id)};
     for (const k of ['target', 'data', 'metadata']) if (k in a && empty(a[k])) delete a[k];
     return [a];
   }
@@ -164,6 +172,15 @@ function action(raw) {
   }
   map(a, 'delay', secs);
   map(a, 'timeout', secs);
+  if (a.continue_on_timeout === true) delete a.continue_on_timeout;
+  if ('wait_for_trigger' in a) a.wait_for_trigger = list(a.wait_for_trigger).flatMap(trigger);
+  if ('parallel' in a) {
+    a.parallel = list(a.parallel).flatMap((x) => {
+      if (isObj(x) && 'sequence' in x && Object.keys(x).length > 1) return [{...x, sequence: actions(x.sequence)}];
+      const sequence = actions(isObj(x) && 'sequence' in x ? x.sequence : x);
+      return sequence.length === 1 && sequence[0].parallel && Object.keys(sequence[0]).length === 1 ? sequence[0].parallel : [{sequence}];
+    });
+  }
   if (isObj(a.variables) && Object.keys(a).length === 1) return Object.entries(a.variables).map(([k, v]) => ({variables: {[k]: v}}));
   return [a];
 }
@@ -199,6 +216,8 @@ const LIMIT = (o) => 'below' in o ? ['below', o.below] : ['above', o.above];
 export function importAutomation(config) {
   const n = normalize(config);
   const vars = new Map(); // Name im YAML -> Blockly-ID
+  const triggerIds = {}; // Block-ID -> Kennung im YAML
+  let triggers = null;
 
   const root = (fields, inputs) => ({
     variables: [...vars].map(([name, id]) => ({name, id})),
@@ -206,6 +225,7 @@ export function importAutomation(config) {
       id: 'root', x: 30, y: 30, deletable: false,
       data: JSON.stringify({
         extra: {...without(config, ...PARTS), description: config.description || ''},
+        triggerIds,
         names: Object.fromEntries([...vars].map(([name, id]) => [id, name])),
       }),
     })]},
@@ -229,7 +249,7 @@ export function importAutomation(config) {
         const b = make();
         if (!b) continue;
         const whole = {...b, ...comment};
-        const {config: got, problems} = translate(root({MODE: 'single'}, {[slot]: whole}));
+        const {config: got, problems} = translate(root({MODE: 'single'}, {TRIGGERS: triggers, [slot]: whole}));
         if (problems.some((p) => p.level === 'error' && p.id !== 'root')) continue;
         const back = normalize(got);
         const [is, want] = slot === 'TRIGGERS' ? [back.triggers, [node]] : slot === 'COND' ? [back.conditions, conditions([node])] : [back.actions, [node]];
@@ -247,19 +267,26 @@ export function importAutomation(config) {
     return vars.has(inner) ? block('variables_get', {VAR: {id: vars.get(inner)}}) : block('ha_v_template', {TEXT: inner});
   };
 
-  const triggerBlock = (t) => {
+  const triggerBlock = (t, id) => {
+    const more = id ? {id} : {};
+    if (id && t.id !== undefined) triggerIds[id] = t.id;
     const ENTITY = t.entity_id;
     const [FOR, UNIT] = unit(t.for || 0);
-    return choose('TRIGGERS', t, [
+    return {...choose('TRIGGERS', t, [
       () => t.trigger === 'state' && 'from' in t && block('ha_t_from', {ENTITY, FROM: t.from, STATE: t.to, FOR, UNIT}),
       () => t.trigger === 'state' && typeof t.to === 'string' && block('ha_t_state', {ENTITY, STATE: t.to, FOR, UNIT}),
       () => t.trigger === 'state' && block('ha_t_change', {ENTITY, WHAT: 'to' in t ? 'state' : 'any'}),
       () => t.trigger === 'numeric_state' && block('ha_t_numeric', {ENTITY, OP: LIMIT(t)[0], VALUE: LIMIT(t)[1], FOR, UNIT}),
+      () => t.trigger === 'template' && block('ha_t_template', {FOR, UNIT}, {COND: value(t.value_template)}),
+      () => t.trigger === 'time' && /^input_datetime\./.test(t.at) && block('ha_t_time_helper', {ENTITY: t.at}),
       () => t.trigger === 'time' && block('ha_t_time', {TIME: t.at.slice(0, 5)}),
       () => t.trigger === 'time_pattern' && block('ha_t_interval', {N: t.minutes.slice(1)}),
       () => t.trigger === 'sun' && block('ha_t_sun', {EVENT: t.event, OFFSET: Math.abs(t.offset || 0) / 60, SIGN: t.offset < 0 ? '-' : '+'}),
       () => t.trigger === 'homeassistant' && block('ha_t_start'),
-    ], 'ha_t_yaml');
+    ].map((make) => () => {
+      const b = make();
+      return b && {...b, ...more};
+    }), 'ha_t_yaml'), ...more};
   };
 
   const conditionBlock = (c) => {
@@ -271,6 +298,7 @@ export function importAutomation(config) {
       () => c.condition === 'not' && kids.length === 1 && block('logic_negate', {}, {BOOL: conditionBlock(kids[0])}),
       () => c.condition === 'state' && c.entity_id === 'sun.sun' && block('ha_c_sun', {STATE: c.state}),
       () => c.condition === 'state' && block('ha_c_state', {ENTITY: c.entity_id, STATE: c.state, OP: 'is'}),
+      () => c.condition === 'trigger' && block('ha_c_trigger', {TRIGGER: Object.keys(triggerIds).find((k) => triggerIds[k] === c.id)}),
       () => c.condition === 'numeric_state' && block('ha_c_numeric', {ENTITY: c.entity_id, OP: LIMIT(c)[0], VALUE: LIMIT(c)[1]}),
       () => c.condition === 'time' && c.weekday && block('ha_c_weekday', Object.fromEntries(DAYS.map(([, d]) => [d, c.weekday.includes(d) ? 'TRUE' : 'FALSE']))),
       () => c.condition === 'time' && block('ha_c_time', {AFTER: c.after.slice(0, 5), BEFORE: c.before.slice(0, 5)}),
@@ -290,11 +318,13 @@ export function importAutomation(config) {
 
   const callBlocks = (a) => {
     const [domain, service] = String(a.action).split('.');
-    const ENTITY = list(a.target?.entity_id).join(',');
+    const ENTITY = [...list(a.target?.entity_id), ...list(a.target?.area_id).map((x) => `area:${x}`)].join(',');
+    if (ENTITY.includes('{')) return []; // Vorlagen passen nicht in die Geräteauswahl
     const {data = {}} = a;
     const [key] = Object.keys(data);
     const valueBlock = (type, k, fields = {ENTITY}, input = 'VALUE') => () => key === k && block(type, fields, {[input]: value(data[k])});
     return [
+      () => a.target?.area_id && !a.target.entity_id && ['turn_on', 'turn_off', 'toggle'].includes(service) && ['light', 'switch', 'fan', 'media_player'].includes(domain) && block('ha_a_area', {KIND: domain, ENTITY, OP: service}),
       () => ['turn_on', 'turn_off', 'toggle'].includes(service) && !['scene', 'script'].includes(domain) && block('ha_a_switch', {ENTITY, OP: service}),
       valueBlock('ha_a_light', 'brightness_pct'),
       valueBlock('ha_a_position', 'position'),
@@ -316,6 +346,13 @@ export function importAutomation(config) {
       ELSE: other && actionStack(other),
     }, {extraState: {...(options.length > 1 && {elseIfCount: options.length - 1}), ...(other && {hasElse: true})}});
     const wait = /^\{\{ is_state\("([^"]+)", ?"([^"]+)"\) \}\}$/.exec(a.wait_template || '');
+    const [TIMEOUT, UNIT] = unit(a.timeout || 0);
+    const limit = {TIMEOUT, UNIT, AFTER: a.continue_on_timeout === false ? 'stop' : 'go'};
+    const parallel = (parts) => {
+      const [first, ...rest] = parts.map((x) => x.sequence);
+      const others = rest.length > 1 ? parallel(parts.slice(1)) : rest[0] && actionStack(rest[0]);
+      return block('ha_a_parallel', {}, {DO0: actionStack(first), DO1: others});
+    };
     return choose('DO', a, 'action' in a ? callBlocks(a) : [
       () => 'if' in a && branches([[a.if, a.then]], a.else),
       () => 'choose' in a && branches(a.choose.map((o) => [o.conditions, o.sequence]), a.default),
@@ -325,15 +362,18 @@ export function importAutomation(config) {
       () => r?.until && block('ha_a_until', {}, {BOOL: conditionBlock(r.until), DO: DO()}),
       () => typeof a.delay === 'number' && block('ha_a_wait', {UNIT: unit(a.delay)[1]}, {VALUE: value(unit(a.delay)[0])}),
       () => isObj(a.delay) && Object.keys(a.delay).length === 1 && block('ha_a_wait', {UNIT: Object.keys(a.delay)[0]}, {VALUE: value(Object.values(a.delay)[0])}),
-      () => wait && block('ha_a_wait_until', {ENTITY: wait[1], STATE: wait[2], TIMEOUT: unit(a.timeout || 0)[0], UNIT: unit(a.timeout || 0)[1]}),
+      () => wait && block('ha_a_wait_until', {ENTITY: wait[1], STATE: wait[2], ...limit}),
+      () => a.wait_for_trigger && block('ha_a_wait_trigger', limit, {TRIGGERS: stack(a.wait_for_trigger.map((t) => triggerBlock(t)))}),
+      () => a.parallel && parallel(a.parallel),
       () => isObj(a.variables) && Object.keys(a.variables).length === 1 && setVariable(Object.entries(a.variables)[0]),
       () => 'stop' in a && block('ha_a_stop'),
     ], 'ha_a_yaml');
   };
   const actionStack = (l) => stack(l.map(actionBlock));
 
+  triggers = stack(n.triggers.map((t, i) => triggerBlock(t, `start_${i}`)));
   const inputs = {
-    TRIGGERS: stack(n.triggers.map(triggerBlock)),
+    TRIGGERS: triggers,
     COND: n.conditions.conditions?.length === 0 ? null : conditionBlock(n.conditions),
     DO: actionStack(n.actions),
   };

@@ -46,3 +46,8 @@ button.be-icon{padding:8px;border-radius:50%;line-height:0}button.be-icon:hover{
 @media(max-width:800px){.be-btn{padding:8px 12px}.be-dialog{padding:16px;max-height:92dvh}}
 .blocklyToolbox,.blocklyToolbox *{font-family:Roboto,"Segoe UI",system-ui,sans-serif!important}
 .be-ran>.blocklyPath{stroke:#00c853!important;stroke-width:3px!important}
+
+.be-logo{width:32px;height:32px}
+.be-search{width:100%;box-sizing:border-box;font:inherit;color:inherit;background:var(--card);border:1px solid var(--l);border-radius:12px;padding:12px 14px;margin-bottom:12px}
+.be-dialog>.be-row{flex:none}.be-row+.be-buttons{margin-top:12px}
+.be-dialog{overflow:auto}

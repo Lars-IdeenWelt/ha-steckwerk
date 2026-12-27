@@ -17,7 +17,9 @@ const STATES = {
 };
 const FALLBACK = {on: 'an', off: 'aus', open: 'offen', closed: 'geschlossen', home: 'zu Hause', not_home: 'abwesend', unavailable: 'nicht verfügbar', unknown: 'unbekannt'};
 export const domainOf = (id) => id.split('.')[0];
-export const nameOf = (id) => ctx.hass?.states[id]?.attributes.friendly_name || id;
+/** Ganze Bereiche stehen im Gerätefeld als "area:<id>". */
+export const areaId = (v) => v.startsWith('area:') ? v.slice(5) : null;
+export const nameOf = (id) => areaId(id) !== null ? `Bereich ${ctx.hass?.areas?.[areaId(id)]?.name || areaId(id)}` : ctx.hass?.states[id]?.attributes.friendly_name || id;
 
 export function stateLabel(entityId, state) {
   const obj = ctx.hass?.states[entityId];
@@ -38,6 +40,21 @@ export function statesFor(entityId) {
   return [...new Set([...list, ...(obj ? [obj.state] : []), 'unavailable'])];
 }
 
+/** Blocktext ohne Auswahlpfeile und ohne die unsichtbaren Richtungszeichen, die "<" umdrehen. */
+export const blockText = (block, max = 60) => {
+  const text = block.toString().replace(/ ▾|[\u200e\u200f]/g, '');
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+};
+
+/** Die Auslöser ganz oben im Startblock. */
+export function triggersOf(ws) {
+  const out = [];
+  let b = ws.getTopBlocks(false).find((x) => x.type === 'ha_when')?.getInputTargetBlock('TRIGGERS');
+  for (; b; b = b.getNextBlock()) out.push(b);
+  return out;
+}
+
+const areaItems = (sub) => Object.values(ctx.hass.areas || {}).map((a) => ({value: `area:${a.area_id}`, label: a.name, sub, first: true}));
 const isNumeric = (s) => s.state !== '' && !isNaN(Number(s.state));
 
 function areaOf(id) {
@@ -54,10 +71,25 @@ const KINDS = {
       const ids = v.split(',');
       return ids.length > 2 ? `${nameOf(ids[0])} +${ids.length - 1} weitere` : ids.map(nameOf).join(' + ');
     },
-    items: ({domains, numeric}) => Object.values(ctx.hass.states)
+    items: ({domains, numeric, areas}) => [...(areas ? areaItems('Ganzer Bereich') : []), ...Object.values(ctx.hass.states)
       .filter((s) => !domains || domains.includes(domainOf(s.entity_id)))
       .filter((s) => !numeric || isNumeric(s) || s.attributes.unit_of_measurement)
-      .map((s) => ({value: s.entity_id, label: nameOf(s.entity_id), sub: s.entity_id, right: stateLabel(s.entity_id, s.state), group: areaOf(s.entity_id)})),
+      .map((s) => ({value: s.entity_id, label: nameOf(s.entity_id), sub: s.entity_id, right: stateLabel(s.entity_id, s.state), group: areaOf(s.entity_id)}))],
+  },
+  area: {
+    title: 'Bereich auswählen',
+    empty: 'Bereich wählen',
+    label: (v) => KINDS.entity.label(v).replace(/Bereich /g, ''),
+    items: () => areaItems(),
+  },
+  trigger: {
+    title: 'Auslöser auswählen',
+    empty: 'Auslöser wählen',
+    label: (v, f) => {
+      const b = f.getSourceBlock()?.workspace.getBlockById(v);
+      return b ? blockText(b, 40) : 'gelöschter Auslöser';
+    },
+    items: (o, f) => triggersOf(f.getSourceBlock().workspace).map((b) => ({value: b.id, label: blockText(b)})),
   },
   state: {
     title: 'Zustand auswählen',

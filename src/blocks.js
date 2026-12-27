@@ -69,6 +69,10 @@ export function defineBlocks() {
   trigger('ha_t_numeric', 'Löst aus, wenn der Wert die Grenze überschreitet oder unterschreitet. Dauer 0 = sofort.', (b) =>
     line(b, '📈', [entity(NUM), 'ENTITY'], 'geht', [limit(), 'OP'], [new FieldNumber(20), 'VALUE'], 'seit', [pos(0), 'FOR'], [unit(), 'UNIT']));
   trigger('ha_t_time', 'Löst jeden Tag um diese Uhrzeit aus.', (b) => line(b, '🕒 täglich um', [time('07:00'), 'TIME'], 'Uhr'));
+  trigger('ha_t_time_helper', 'Löst zu der Uhrzeit aus, die im Helfer „Datum und/oder Uhrzeit“ eingestellt ist.', (b) =>
+    line(b, '🕒 zur Zeit aus', [entity({domains: ['input_datetime']}), 'ENTITY']));
+  trigger('ha_t_template', 'Löst aus, sobald die Bedingung wahr wird. Danach erst wieder, wenn sie zwischendurch falsch war. Dauer 0 = sofort.', (b) =>
+    slot(b, ['✨ sobald gilt'], 'COND', 'Boolean', ['seit', [pos(0), 'FOR'], [unit(), 'UNIT']]));
   trigger('ha_t_interval', 'Löst regelmäßig aus.', (b) =>
     line(b, '🔁 alle', [new FieldDropdown(['1', '2', '5', '10', '15', '20', '30'].map((n) => [n, n])), 'N'], 'Minuten'));
   trigger('ha_t_sun', 'Löst bei Sonnenauf- oder -untergang aus, auf Wunsch versetzt.', (b) =>
@@ -86,29 +90,44 @@ export function defineBlocks() {
   condition('ha_c_weekday', 'Prüft den Wochentag.', (b) =>
     line(b, '📅 heute ist', ...DAYS.flatMap(([label, d]) => [label, [new FieldCheckbox(!['sat', 'sun'].includes(d)), d]])));
 
+  condition('ha_c_trigger', 'Prüft, welcher Auslöser die Automation gestartet hat. Beim Testlauf ist das keiner.', (b) =>
+    line(b, '⚡ ausgelöst durch', [new FieldPick('trigger'), 'TRIGGER']));
+
+  action('ha_a_area', 'device', 'Schaltet alle Geräte dieser Art in einem Bereich.', (b) =>
+    line(b, '🏠 schalte alle', [new FieldDropdown([['Lichter', 'light'], ['Schalter', 'switch'], ['Ventilatoren', 'fan'], ['Medienplayer', 'media_player']]), 'KIND'], 'in', [new FieldPick('area', {multi: true}), 'ENTITY'], [new FieldDropdown([['ein', 'turn_on'], ['aus', 'turn_off'], ['um', 'toggle']]), 'OP']));
   action('ha_a_switch', 'device', 'Schaltet ein Gerät.', (b) =>
     line(b, '🔌 schalte', [entity(SWITCHABLE), 'ENTITY'], [new FieldDropdown([['ein', 'turn_on'], ['aus', 'turn_off'], ['um', 'toggle']]), 'OP']));
   action('ha_a_light', 'device', 'Schaltet ein Licht mit dieser Helligkeit ein.', (b) =>
-    slot(b, ['💡 schalte', [entity({domains: ['light'], multi: true}), 'ENTITY'], 'ein mit'], 'VALUE', 'Number', ['% Helligkeit']));
+    slot(b, ['💡 schalte', [entity({domains: ['light'], multi: true, areas: true}), 'ENTITY'], 'ein mit'], 'VALUE', 'Number', ['% Helligkeit']));
   action('ha_a_cover', 'device', 'Öffnet, schließt oder stoppt einen Rollladen.', (b) =>
-    line(b, '🪟', [new FieldDropdown([['öffne', 'open_cover'], ['schließe', 'close_cover'], ['stoppe', 'stop_cover']]), 'OP'], [entity({domains: ['cover'], multi: true}), 'ENTITY']));
+    line(b, '🪟', [new FieldDropdown([['öffne', 'open_cover'], ['schließe', 'close_cover'], ['stoppe', 'stop_cover']]), 'OP'], [entity({domains: ['cover'], multi: true, areas: true}), 'ENTITY']));
   action('ha_a_position', 'device', '0 % = geschlossen, 100 % = offen.', (b) =>
-    slot(b, ['🪟 fahre', [entity({domains: ['cover'], multi: true}), 'ENTITY'], 'auf'], 'VALUE', 'Number', ['% offen']));
+    slot(b, ['🪟 fahre', [entity({domains: ['cover'], multi: true, areas: true}), 'ENTITY'], 'auf'], 'VALUE', 'Number', ['% offen']));
   action('ha_a_climate', 'device', 'Stellt die Zieltemperatur ein.', (b) =>
-    slot(b, ['🌡️ stelle', [entity({domains: ['climate'], multi: true}), 'ENTITY'], 'auf'], 'VALUE', 'Number', ['°']));
+    slot(b, ['🌡️ stelle', [entity({domains: ['climate'], multi: true, areas: true}), 'ENTITY'], 'auf'], 'VALUE', 'Number', ['°']));
   action('ha_a_set', 'device', 'Schreibt einen Wert in einen Helfer. Helfer behalten ihren Wert dauerhaft, auch nach einem Neustart.', (b) =>
     slot(b, ['💾 setze Helfer', [entity({domains: ['input_number', 'input_text', 'input_select', 'number', 'text', 'select']}), 'ENTITY'], 'auf'], 'VALUE'));
   action('ha_a_run', 'device', 'Aktiviert eine Szene oder startet ein Skript.', (b) =>
     line(b, '🎬 starte Szene/Skript', [entity({domains: ['scene', 'script'], multi: true}), 'ENTITY']));
   action('ha_a_action', 'device', 'Führt eine beliebige Home-Assistant-Aktion aus. Daten zum Beispiel: volume_level: 0.3', (b) => {
     line(b, '⚙️ Aktion', [new FieldPick('action'), 'ACTION']);
-    line(b, 'Gerät (optional)', [entity({multi: true}), 'ENTITY'], 'Daten', [new FieldTextInput(''), 'DATA']);
+    line(b, 'Gerät (optional)', [entity({multi: true, areas: true}), 'ENTITY'], 'Daten', [new FieldTextInput(''), 'DATA']);
   });
 
   action('ha_a_wait', 'wait', 'Wartet diese Zeit ab.', (b) => slot(b, ['⏳ warte'], 'VALUE', 'Number', [[unit(), 'UNIT']]));
   action('ha_a_stop', 'wait', 'Beendet diesen Durchlauf sofort. Alles danach wird nicht mehr ausgeführt.', (b) => line(b, '⏹️ Durchlauf beenden'));
-  action('ha_a_wait_until', 'wait', 'Wartet, bis der Zustand erreicht ist. Nach der Höchstdauer geht es trotzdem weiter. 0 = unbegrenzt.', (b) =>
-    line(b, '⏳ warte bis', [entity(), 'ENTITY'], [state(), 'STATE'], 'ist, höchstens', [pos(0), 'TIMEOUT'], [unit(), 'UNIT']));
+  const after = () => new FieldDropdown([['trotzdem weiter', 'go'], ['Durchlauf beenden', 'stop']]);
+  action('ha_a_wait_trigger', 'wait', 'Wartet, bis einer dieser Auslöser eintritt. Höchstdauer 0 = unbegrenzt.', (b) => {
+    line(b, '⏳ warte, bis eines davon passiert');
+    b.appendStatementInput('TRIGGERS').setCheck('Trigger');
+    line(b, 'höchstens', [pos(0), 'TIMEOUT'], [unit(), 'UNIT'], ', danach', [after(), 'AFTER']);
+  });
+  action('ha_a_parallel', 'wait', 'Beide Teile laufen gleichzeitig. Weiter geht es, wenn beide fertig sind. Für mehr Teile einen zweiten Block hineinstecken.', (b) => {
+    b.appendStatementInput('DO0').setCheck('Action').appendField('⇉ gleichzeitig');
+    b.appendStatementInput('DO1').setCheck('Action').appendField('und');
+  });
+  action('ha_a_wait_until', 'wait', 'Wartet, bis der Zustand erreicht ist. Höchstdauer 0 = unbegrenzt.', (b) =>
+    line(b, '⏳ warte bis', [entity(), 'ENTITY'], [state(), 'STATE'], 'ist, höchstens', [pos(0), 'TIMEOUT'], [unit(), 'UNIT'], ', danach', [after(), 'AFTER']));
   action('ha_a_notify', 'notify', 'Schickt eine Nachricht.', (b) =>
     slot(b, ['📱 sende an', [new FieldPick('notify', {value: 'persistent_notification.create'}), 'TARGET'], 'Text'], 'MESSAGE'));
 
@@ -158,11 +177,11 @@ export const FUNCTIONS = 'STECKWERK_FUNCTIONS';
 export const toolbox = {
   kind: 'categoryToolbox',
   contents: [
-    cat('Auslöser', 'trigger', 'ha_t_state', 'ha_t_from', 'ha_t_change', 'ha_t_numeric', 'ha_t_time', 'ha_t_interval', 'ha_t_sun', 'ha_t_start', 'ha_t_yaml'),
+    cat('Auslöser', 'trigger', 'ha_t_state', 'ha_t_from', 'ha_t_change', 'ha_t_numeric', 'ha_t_template', 'ha_t_time', 'ha_t_time_helper', 'ha_t_interval', 'ha_t_sun', 'ha_t_start', 'ha_t_yaml'),
     cat('Logik', 'logic', 'controls_if', {type: 'controls_if', extraState: {hasElse: true}}, 'logic_operation', 'logic_negate', b('logic_compare', {A: n(1), B: n(1)}), 'logic_boolean'),
-    cat('Bedingungen', 'condition', 'ha_c_state', 'ha_c_numeric', 'ha_c_sun', 'ha_c_time', 'ha_c_weekday', 'ha_c_yaml'),
-    cat('Geräte steuern', 'device', 'ha_a_switch', b('ha_a_light', {VALUE: n(60)}), 'ha_a_cover', b('ha_a_position', {VALUE: n(50)}), b('ha_a_climate', {VALUE: n(21)}), b('ha_a_set', {VALUE: n(0)}), 'ha_a_run', 'ha_a_action', 'ha_a_yaml'),
-    cat('Warten', 'wait', b('ha_a_wait', {VALUE: n(3)}), 'ha_a_wait_until', 'ha_a_stop'),
+    cat('Bedingungen', 'condition', 'ha_c_state', 'ha_c_numeric', 'ha_c_sun', 'ha_c_time', 'ha_c_weekday', 'ha_c_trigger', 'ha_c_yaml'),
+    cat('Geräte steuern', 'device', 'ha_a_switch', 'ha_a_area', b('ha_a_light', {VALUE: n(60)}), 'ha_a_cover', b('ha_a_position', {VALUE: n(50)}), b('ha_a_climate', {VALUE: n(21)}), b('ha_a_set', {VALUE: n(0)}), 'ha_a_run', 'ha_a_action', 'ha_a_yaml'),
+    cat('Warten & Ablauf', 'wait', b('ha_a_wait', {VALUE: n(3)}), 'ha_a_wait_until', 'ha_a_wait_trigger', 'ha_a_parallel', 'ha_a_stop'),
     cat('Schleifen', 'loop', b('controls_repeat_ext', {TIMES: n(3)}), 'controls_whileUntil', 'ha_a_until', b('controls_for', {FROM: n(1), TO: n(10), BY: n(1)})),
     cat('Nachrichten', 'notify', b('ha_a_notify', {MESSAGE: t('Hallo!')})),
     cat('Werte & Rechnen', 'math', 'math_number', 'ha_v_number', b('math_arithmetic', {A: n(1), B: n(1)}), b('ha_v_round', {VALUE: n(3.14)}), b('ha_v_minmax', {A: n(1), B: n(2)}), b('math_random_int', {FROM: n(1), TO: n(100)})),

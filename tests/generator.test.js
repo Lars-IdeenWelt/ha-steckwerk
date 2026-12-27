@@ -4,6 +4,7 @@ import * as Blockly from 'blockly/core';
 import * as De from 'blockly/msg/de';
 import 'blockly/blocks';
 import {defineBlocks, emptyWorkspace, migrate, toolbox} from '../src/blocks.js';
+import {EXAMPLES} from '../src/examples.js';
 import {ctx} from '../src/fields.js';
 import {generate, toYaml} from '../src/generator.js';
 
@@ -144,4 +145,49 @@ test('Funktion, die sich selbst aufruft, ist ein Fehler', () => {
 test('Mehrere Geräte und Kommentar als Alias', () => {
   const a = run(time, block('ha_a_switch', {ENTITY: 'light.a,switch.b', OP: 'turn_off'}, {}, {icons: {comment: {text: 'Alles aus'}}})).config.actions[0];
   assert.deepEqual(a, {alias: 'Alles aus', action: 'homeassistant.turn_off', target: {entity_id: ['light.a', 'switch.b']}});
+});
+
+test('Beispiele brauchen nur noch Geräte und Empfänger', () => {
+  for (const e of EXAMPLES) {
+    const ws = new Blockly.Workspace();
+    Blockly.serialization.workspaces.load(e.workspace, ws);
+    const {problems} = generate(ws, e.name);
+    assert.deepEqual(problems.filter((p) => !/noch kein (Gerät|Empfänger) ausgewählt/.test(p.text)), [], e.name);
+  }
+});
+
+test('ausgelöst durch: Kennung nur bei Bedarf, gelöschter Auslöser ist ein Fehler', () => {
+  const cond = (TRIGGER) => block('ha_c_trigger', {TRIGGER});
+  const two = seq(block('ha_t_time', {TIME: '07:00'}, {}, {id: 'A'}), block('ha_t_start', {}, {}, {id: 'B'}));
+  const {config, problems} = run(two, block('controls_if', {}, {IF0: cond('B'), DO0: wait}));
+  assert.deepEqual(problems, []);
+  assert.deepEqual(config.triggers.map((t) => t.id), [undefined, 'ausloeser_2']);
+  assert.deepEqual(config.actions[0].if, [{condition: 'trigger', id: 'ausloeser_2'}]);
+  assert.ok(run(two, block('controls_if', {}, {IF0: cond('weg'), DO0: wait})).problems.some((p) => /nicht mehr/.test(p.text)));
+});
+
+test('Bereiche und Geräte gemischt', () => {
+  const {actions} = run(time, seq(
+    block('ha_a_area', {KIND: 'light', ENTITY: 'area:flur,area:bad', OP: 'turn_off'}),
+    block('ha_a_light', {ENTITY: 'area:flur,light.x'}, {VALUE: n(10)}),
+  )).config;
+  assert.deepEqual(actions[0], {action: 'light.turn_off', target: {area_id: ['flur', 'bad']}});
+  assert.deepEqual(actions[1].target, {entity_id: 'light.x', area_id: 'flur'});
+});
+
+test('gleichzeitig: verschachtelt wird flach, Pfade stimmen', () => {
+  const p = (a, b) => block('ha_a_parallel', {}, {DO0: a, DO1: b});
+  const {config, paths} = run(time, p(wait, p(block('ha_a_stop'), seq(wait, wait))));
+  assert.equal(config.actions[0].parallel.length, 3);
+  assert.ok(paths.has('action/0/parallel/2/sequence/1'));
+});
+
+test('Bedingung als Auslöser ohne Variablen', () => {
+  assert.deepEqual(run(block('ha_t_template', {FOR: 0}, {COND: dark}), wait).config.triggers, [{trigger: 'template', value_template: '{{ is_state("sun.sun", "below_horizon") }}'}]);
+  assert.ok(run(block('ha_t_template', {}, {COND: x}), wait).problems.some((p) => p.level === 'error'));
+});
+
+test('YAML-Bedingung innerhalb einer Rechnung meldet einen Fehler statt abzustürzen', () => {
+  const and = block('logic_operation', {OP: 'AND'}, {A: block('ha_c_yaml', {YAML: 'condition: zone'}), B: dark});
+  assert.ok(run(time, block('variables_set', X, {VALUE: and})).problems.some((p) => /Vorlage/.test(p.text)));
 });

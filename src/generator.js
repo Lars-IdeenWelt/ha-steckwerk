@@ -1,7 +1,7 @@
 import * as Blockly from 'blockly/core';
 import yaml from 'js-yaml';
 import {DAYS} from './blocks.js';
-import {ctx, domainOf, parseYaml} from './fields.js';
+import {areaId, ctx, domainOf, parseYaml, triggersOf} from './fields.js';
 
 const TURN = ['light', 'switch', 'input_boolean', 'fan', 'humidifier', 'siren', 'remote', 'automation'];
 
@@ -32,7 +32,9 @@ export function generate(workspace, alias) {
     return ids.length > 1 ? ids : id;
   };
   const known = (b, id) => {
-    if (ctx.hass && !ctx.hass.states[id]) problem(b, `„${id}“ gibt es in Home Assistant nicht (mehr).`, 'warning');
+    if (areaId(id) !== null) {
+      if (ctx.hass?.areas && !ctx.hass.areas[areaId(id)]) problem(b, `Den Bereich „${areaId(id)}“ gibt es in Home Assistant nicht (mehr).`, 'warning');
+    } else if (ctx.hass && !ctx.hass.states[id]) problem(b, `„${id}“ gibt es in Home Assistant nicht (mehr).`, 'warning');
   };
   const st = (b) => {
     const v = f(b, 'STATE');
@@ -41,7 +43,36 @@ export function generate(workspace, alias) {
   };
   const dur = (b, name) => ({[f(b, 'UNIT')]: num(b, name)});
   const forDur = (b) => num(b, 'FOR') > 0 ? {for: dur(b, 'FOR')} : {};
-  const call = (action, entity_id, data) => ({action, ...(entity_id && {target: {entity_id}}), ...(data && {data})});
+  const oneOrMany = (l) => l.length > 1 ? l : l[0];
+  const target = (value) => {
+    const all = [value].flat();
+    const areas = all.map(areaId).filter((a) => a !== null);
+    const entities = all.filter((i) => areaId(i) === null);
+    return {...(entities.length && {entity_id: oneOrMany(entities)}), ...(areas.length && {area_id: oneOrMany(areas)})};
+  };
+  const call = (action, ids, data) => ({action, ...(ids && {target: target(ids)}), ...(data && {data})});
+
+  /** Kennung eines Auslösers. In HA steht sie nur, wenn sie gebraucht wird oder aus dem Import stammt. */
+  const starts = when ? triggersOf(workspace) : [];
+  const triggerIds = new Map(Object.entries(meta.triggerIds || {}));
+  for (const b of starts) if (b.type === 'ha_t_yaml') {
+    try {
+      const own = parseYaml(f(b, 'YAML'))?.id;
+      if (own !== undefined) triggerIds.set(b.id, String(own));
+    } catch { /* wird beim Übersetzen des Blocks gemeldet */ }
+  }
+  const triggerId = (b) => {
+    const id = f(b, 'TRIGGER');
+    const start = starts.find((s) => s.id === id);
+    if (!start?.isEnabled()) {
+      problem(b, id ? 'Den gewählten Auslöser gibt es nicht mehr.' : 'Es ist noch kein Auslöser ausgewählt.');
+      return '';
+    }
+    for (let i = starts.indexOf(start) + 1; !triggerIds.has(id); i++) {
+      if (![...triggerIds.values()].includes(`ausloeser_${i}`)) triggerIds.set(id, `ausloeser_${i}`);
+    }
+    return triggerIds.get(id);
+  };
 
   /** Eindeutiger, in Vorlagen erlaubter Name. "v_" verhindert Konflikte mit states, now … */
   const variable = (b) => nameFor(b.getField('VAR').getVariable());
@@ -63,6 +94,10 @@ export function generate(workspace, alias) {
     const b = parent.getInputTargetBlock(name);
     if (!b?.isEnabled()) {
       problem(parent, 'Hier fehlt ein Wert.');
+      return '0';
+    }
+    if (!asExpr[b.type]) {
+      problem(b, 'Der YAML-Block funktioniert hier nicht. Nimm stattdessen den Block „Vorlage“.');
       return '0';
     }
     const e = asExpr[b.type](b);
@@ -119,6 +154,7 @@ export function generate(workspace, alias) {
     logic_compare: (b) => `(${expr(b, 'A')} ${OPS[f(b, 'OP')]} ${expr(b, 'B')})`,
     logic_operation: (b) => `(${expr(b, 'A')} ${f(b, 'OP').toLowerCase()} ${expr(b, 'B')})`,
     logic_negate: (b) => `(not ${expr(b, 'BOOL')})`,
+    ha_c_trigger: (b) => `(trigger.id is defined and trigger.id == ${text(triggerId(b))})`,
     ha_c_state: (b) => `(${f(b, 'OP') === 'not' ? 'not ' : ''}is_state(${text(ent(b))}, ${text(st(b))}))`,
     ha_c_numeric: (b) => {
       const e = `states(${text(ent(b))})`;
@@ -139,7 +175,7 @@ export function generate(workspace, alias) {
     for (; b; b = b.getNextBlock()) {
       if (!b.isEnabled()) continue;
       if (b.type.startsWith('ha_t_') === triggers) out.push(...[one(b)].flat());
-      else problem(b, triggers ? 'Hier oben sind nur Auslöser erlaubt.' : 'Auslöser gehören nach oben unter „Wenn eines davon passiert“.');
+      else problem(b, triggers ? 'Hier sind nur Auslöser erlaubt.' : 'Auslöser gehören nach oben unter „Wenn eines davon passiert“.');
     }
     return out;
   };
@@ -198,6 +234,14 @@ export function generate(workspace, alias) {
     },
     ha_t_numeric: (b) => ({trigger: 'numeric_state', entity_id: ent(b), [f(b, 'OP')]: num(b, 'VALUE'), ...forDur(b)}),
     ha_t_time: (b) => ({trigger: 'time', at: `${f(b, 'TIME')}:00`}),
+    ha_t_time_helper: (b) => ({trigger: 'time', at: ent(b)}),
+    ha_t_template: (b) => {
+      const c = b.getInputTargetBlock('COND');
+      if (c?.getDescendants(false).some((x) => x.isEnabled() && ['variables_get', 'ha_c_trigger', 'ha_v_trigger'].includes(x.type))) {
+        problem(b, 'Variablen und Angaben zum Auslöser gibt es erst, wenn die Automation läuft. Als Auslöser gehen sie nicht.');
+      }
+      return {trigger: 'template', value_template: `{{ ${c?.isEnabled() && c.type === 'ha_v_template' ? template(c) : expr(b, 'COND')} }}`, ...forDur(b)};
+    },
     ha_t_interval: (b) => ({trigger: 'time_pattern', minutes: `/${f(b, 'N')}`}),
     ha_t_sun: (b) => {
       const m = Math.round(num(b, 'OFFSET'));
@@ -211,6 +255,7 @@ export function generate(workspace, alias) {
       return f(b, 'OP') === 'not' ? {condition: 'not', conditions: [c]} : c;
     },
     ha_c_numeric: (b) => ({condition: 'numeric_state', entity_id: ent(b), [f(b, 'OP')]: num(b, 'VALUE')}),
+    ha_c_trigger: (b) => ({condition: 'trigger', id: triggerId(b)}),
     ha_c_sun: (b) => ({condition: 'state', entity_id: 'sun.sun', state: f(b, 'STATE')}),
     ha_c_time: (b) => ({condition: 'time', after: `${f(b, 'AFTER')}:00`, before: `${f(b, 'BEFORE')}:00`}),
     ha_c_weekday: (b) => {
@@ -228,7 +273,7 @@ export function generate(workspace, alias) {
     controls_whileUntil: (b) => {
       const c = cond(b, 'BOOL');
       const inner = b.getInputTargetBlock('DO')?.getDescendants(false) || [];
-      if (!inner.some((x) => x.isEnabled() && ['ha_a_wait', 'ha_a_wait_until', 'ha_a_yaml', 'procedures_callnoreturn', 'variables_set', 'math_change'].includes(x.type))) {
+      if (!inner.some((x) => x.isEnabled() && ['ha_a_wait', 'ha_a_wait_until', 'ha_a_wait_trigger', 'ha_a_yaml', 'procedures_callnoreturn', 'variables_set', 'math_change'].includes(x.type))) {
         problem(b, 'Ohne „warte“ läuft diese Schleife ungebremst. Home Assistant bricht sie nach 10.000 Runden ab.', 'warning');
       }
       return loop(b, {while: [f(b, 'MODE') === 'UNTIL' ? {condition: 'not', conditions: [c]} : c]});
@@ -271,6 +316,12 @@ export function generate(workspace, alias) {
       const id = ent(b);
       return call(`${serviceDomain(id)}.${f(b, 'OP')}`, id);
     },
+    ha_a_area: (b) => {
+      const id = f(b, 'ENTITY');
+      if (!id) problem(b, 'Es ist noch kein Bereich ausgewählt.');
+      id.split(',').filter(Boolean).forEach((i) => known(b, i));
+      return call(`${f(b, 'KIND')}.${f(b, 'OP')}`, id.split(',').filter(Boolean));
+    },
     ha_a_light: (b) => call('light.turn_on', ent(b), {brightness_pct: val(b, 'VALUE', {min: 0, max: 100})}),
     ha_a_cover: (b) => call(`cover.${f(b, 'OP')}`, ent(b)),
     ha_a_position: (b) => call('cover.set_cover_position', ent(b), {position: position(val(b, 'VALUE', {min: 0, max: 100}))}),
@@ -308,8 +359,19 @@ export function generate(workspace, alias) {
     ha_a_stop: () => ({stop: 'Beendet durch Steckwerk'}),
     ha_a_wait_until: (b) => ({
       wait_template: `{{ is_state(${JSON.stringify(ent(b))}, ${JSON.stringify(st(b))}) }}`,
-      ...(num(b, 'TIMEOUT') > 0 && {timeout: dur(b, 'TIMEOUT')}),
+      ...timeout(b),
     }),
+    ha_a_wait_trigger: (b) => {
+      const wait_for_trigger = chain(b.getInputTargetBlock('TRIGGERS'), true);
+      if (!wait_for_trigger.length) problem(b, 'Hier fehlt ein Auslöser, auf den gewartet wird.');
+      return {wait_for_trigger, ...timeout(b)};
+    },
+    ha_a_parallel: (b) => {
+      const parts = ['DO0', 'DO1'].map((k) => chain(b.getInputTargetBlock(k))).filter((p) => p.length);
+      if (!parts.length) problem(b, 'In diesem „gleichzeitig“ passiert nichts.', 'warning');
+      // Direkt verschachtelte Blöcke zu einer Liste zusammenfassen
+      return {parallel: parts.flatMap((p) => p.length === 1 && p[0].parallel && !p[0].alias && p[0].parallel.every((x) => x.sequence) ? p[0].parallel : [{sequence: p}])};
+    },
     ha_a_notify: (b) => {
       const target = f(b, 'TARGET');
       const message = String(val(b, 'MESSAGE', {number: false}));
@@ -331,6 +393,7 @@ export function generate(workspace, alias) {
     const [d, ...more] = new Set([id].flat().map(domainOf));
     return !more.length && TURN.includes(d) ? d : 'homeassistant';
   };
+  const timeout = (b) => num(b, 'TIMEOUT') > 0 ? {timeout: dur(b, 'TIMEOUT'), ...(f(b, 'AFTER') === 'stop' && {continue_on_timeout: false})} : {};
   const position = (v) => typeof v === 'number' ? Math.round(v) : v.replace(/ }}$/, ' | round | int }}');
 
   for (const b of top) if (b !== when && !b.type.startsWith('procedures_def')) problem(b, 'Dieser Block hängt nirgends dran und wird ignoriert.', 'warning');
@@ -354,6 +417,7 @@ export function generate(workspace, alias) {
     conditions: only?.isEnabled() ? split(one(only)) : [],
     actions: chain(when.getInputTargetBlock('DO')),
   };
+  for (const t of config.triggers) if (triggerIds.has(ids.get(t))) t.id = triggerIds.get(ids.get(t));
   if (!config.triggers.length) problem(when, 'Es fehlt ein Auslöser.');
   if (!config.actions.length) problem(when, 'Unter „dann“ fehlt noch eine Aktion.');
   if (vars.size) {
@@ -390,6 +454,7 @@ function tracePaths(config, ids) {
     actions(a.default, `${p}/default`);
     conditions(a.repeat?.while, `${p}/repeat/while`);
     conditions(a.repeat?.until, `${p}/repeat/until`);
+    if (Array.isArray(a.parallel)) a.parallel.forEach((x, k) => actions(x?.sequence, `${p}/parallel/${k}/sequence`));
     actions(a.repeat?.sequence, `${p}/repeat/sequence`);
   });
   config.triggers.forEach((t, i) => add(`trigger/${i}`, t));

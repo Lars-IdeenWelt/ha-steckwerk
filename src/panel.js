@@ -1,11 +1,13 @@
 import * as Blockly from 'blockly/core';
 import * as libraryBlocks from 'blockly/blocks';
 import * as De from 'blockly/msg/de';
-import {mdiArrowLeft, mdiClose, mdiCodeBraces, mdiContentSave, mdiDelete, mdiMenu, mdiPlay, mdiRedo, mdiToggleSwitch, mdiToggleSwitchOffOutline, mdiUndo} from '@mdi/js';
+import {mdiArrowLeft, mdiClose, mdiCodeBraces, mdiContentSave, mdiDotsVertical, mdiMenu, mdiPlay, mdiRedo, mdiToggleSwitch, mdiToggleSwitchOffOutline, mdiUndo} from '@mdi/js';
 import css from './style.css';
+import logo from './icon.svg';
 import {defineBlocks, emptyWorkspace, FUNCTIONS, makeTheme, migrate, toolbox, VARIABLES} from './blocks.js';
-import {confirmDialog, el, pick, promptDialog} from './dialogs.js';
-import {ctx, FieldPick} from './fields.js';
+import {confirmDialog, el, menu, pick, promptDialog} from './dialogs.js';
+import {EXAMPLES} from './examples.js';
+import {blockText as label, ctx, FieldPick} from './fields.js';
 import {generate, toYaml} from './generator.js';
 import {canon, importAutomation} from './importer.js';
 
@@ -41,11 +43,6 @@ const RESULT = {
   finished: 'vollständig durchgelaufen', running: 'läuft gerade', error: 'mit Fehler abgebrochen', aborted: 'vorzeitig beendet',
   cancelled: 'abgebrochen, zum Beispiel durch einen Neustart', failed_single: 'nicht gestartet, weil noch ein Durchlauf lief', failed_max_runs: 'nicht gestartet, weil zu viele Durchläufe liefen',
 };
-/** Blocktext ohne Auswahlpfeile und ohne die unsichtbaren Richtungszeichen, die "<" umdrehen. */
-const label = (block) => {
-  const text = block.toString().replace(/ ▾|[\u200e\u200f]/g, '');
-  return text.length > 60 ? `${text.slice(0, 60)}…` : text;
-};
 /** Nur das, was den Ablauf bestimmt. */
 const core = (c) => canon({triggers: c.triggers, conditions: c.conditions || [], actions: c.actions, mode: c.mode || 'single'});
 
@@ -58,6 +55,7 @@ class SteckwerkPanel extends HTMLElement {
   #ws = null;
   #dark = null;
   #listKey = '';
+  #search = '';
   #dirty = false;
   #tab = 'yaml';
   #trace = null; // letzter Ablauf, wie HA ihn liefert; false = keiner vorhanden
@@ -79,7 +77,10 @@ class SteckwerkPanel extends HTMLElement {
   set narrow(v) {
     if (v === this.#narrow) return;
     this.#narrow = v;
-    if (this.#ready && !this.#project) this.#renderList();
+    if (this.#ready && !this.#project) {
+      this.replaceChildren();
+      this.#renderList();
+    }
   }
 
   connectedCallback() {
@@ -160,22 +161,34 @@ class SteckwerkPanel extends HTMLElement {
 
   #renderList() {
     this.#listKey = this.#projects.map((p) => this.#status(p)).join();
-    const rows = [...this.#projects].sort((a, b) => a.name.localeCompare(b.name, 'de')).map((p) => {
+    const words = this.#search.toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = this.#projects.filter((p) => words.every((w) => p.name.toLowerCase().includes(w)));
+    const rows = hits.sort((a, b) => a.name.localeCompare(b.name, 'de')).map((p) => {
       const s = p.published && this.#entity(p.id);
       const on = s?.state === 'on';
       return el('div', {className: 'be-project'},
         el('button', {className: 'open', onclick: () => this.#open(p.id)}, p.name, el('small', {textContent: this.#status(p)})),
         s ? icon(on ? mdiToggleSwitch : mdiToggleSwitchOffOutline, `${p.name} ${on ? 'ausschalten' : 'einschalten'}`, () => this.#toggle(s, on)) : null,
-        icon(mdiDelete, `${p.name} löschen`, () => this.#delete(p)));
+        icon(mdiDotsVertical, `Mehr zu ${p.name}`, () => this.#more(p)));
     });
+    const empty = this.#projects.length ? 'Nichts gefunden.' : 'Noch keine Automation. Lege oben rechts die erste an.';
+    const content = rows.length ? rows : [el('div', {className: 'be-empty', textContent: empty})];
+    // Beim Tippen nur die Liste erneuern, sonst verliert das Suchfeld den Cursor
+    const old = this.querySelector('.be-found');
+    if (old && this.#projects.length > 5) return old.replaceChildren(...content);
     this.replaceChildren(
       el('div', {className: 'be-head'},
         this.#narrow ? icon(mdiMenu, 'Menü', () => this.dispatchEvent(new Event('hass-toggle-menu', {bubbles: true, composed: true}))) : null,
+        this.#narrow ? null : el('img', {className: 'be-logo', src: logo, alt: ''}),
         el('h1', {textContent: 'Steckwerk'}),
         el('button', {className: 'be-btn', textContent: 'Vorhandene öffnen', onclick: () => this.#import()}),
         el('button', {className: 'be-btn primary', textContent: this.#narrow ? 'Neu' : 'Neue Automation', onclick: () => this.#new()})),
-      el('div', {className: 'be-projects'}, ...(rows.length ? rows :
-        [el('div', {className: 'be-empty', textContent: 'Noch keine Automation. Lege oben rechts die erste an.'})])));
+      el('div', {className: 'be-projects'},
+        this.#projects.length > 5 ? el('input', {type: 'search', className: 'be-search', placeholder: 'Automationen suchen …', 'aria-label': 'Automationen suchen', value: this.#search, oninput: (e) => {
+          this.#search = e.target.value;
+          this.#renderList();
+        }}) : null,
+        el('div', {className: 'be-found'}, ...content)));
   }
 
   async #toggle(entity, on) {
@@ -200,8 +213,51 @@ class SteckwerkPanel extends HTMLElement {
 
   // ---------- Editor ----------
 
-  #new() {
-    this.#edit({id: String(Date.now()), name: 'Neue Automation', workspace: emptyWorkspace(), config: null});
+  async #new() {
+    const choice = await menu('Neue Automation', [
+      {label: 'Leer anfangen', value: {name: 'Neue Automation', workspace: emptyWorkspace()}},
+      ...EXAMPLES.map((e) => ({label: `Beispiel: ${e.name}`, sub: e.text, value: e})),
+      {label: 'Aus Datei laden', sub: 'Eine mit „Als Datei sichern“ gespeicherte Automation', value: 'file'},
+    ]);
+    if (choice === 'file') this.#fromFile();
+    else if (choice) this.#create(choice.name, choice.workspace, choice.text);
+  }
+
+  /** Neues Projekt öffnen; mit Inhalt gilt es gleich als ungespeichert. */
+  #create(name, workspace, filled = false) {
+    this.#edit({id: String(Date.now()), name, workspace: structuredClone(workspace), config: null}, !!filled);
+  }
+
+  async #more(p) {
+    const choice = await menu(p.name, [
+      {label: 'Duplizieren', sub: 'Kopie öffnen, zum Beispiel für einen anderen Raum', value: 'copy'},
+      {label: 'Als Datei sichern', sub: 'Zum Aufheben oder Weitergeben', value: 'file'},
+      {label: 'Löschen', value: 'delete'},
+    ]);
+    if (choice === 'delete') return this.#delete(p);
+    if (!choice) return;
+    try {
+      const {name, workspace} = await this.#ws_('get', {project_id: p.id});
+      if (choice === 'copy') return this.#create(`${name} (Kopie)`, workspace, true);
+      const url = URL.createObjectURL(new Blob([JSON.stringify({steckwerk: 1, name, workspace}, null, 1)], {type: 'application/json'}));
+      el('a', {href: url, download: `${name.replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'Automation'}.steckwerk.json`}).click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (e) {
+      this.#toast(errorText(e), true);
+    }
+  }
+
+  #fromFile() {
+    const input = el('input', {type: 'file', accept: '.json,application/json', onchange: async () => {
+      try {
+        const {steckwerk, name, workspace} = JSON.parse(await input.files[0].text());
+        if (!steckwerk || typeof name !== 'string' || !workspace?.blocks) throw new Error();
+        this.#create(name.slice(0, 200), workspace, true);
+      } catch {
+        this.#toast('Das ist keine Steckwerk-Datei.', true);
+      }
+    }});
+    input.click();
   }
 
   /** Eine Automation öffnen, die nicht mit Steckwerk erstellt wurde. */
@@ -355,6 +411,8 @@ class SteckwerkPanel extends HTMLElement {
   #renderSide() {
     const generated = generate(this.#ws, this.#project.name);
     const {config, problems} = generated;
+    // Ihr Text folgt dem gewählten Auslöser
+    for (const b of this.#ws.getBlocksByType('ha_c_trigger')) b.getField('TRIGGER').forceRerender();
     for (const n of this.querySelectorAll('.be-ran')) n.classList.remove('be-ran');
     const tab = (id, label) => el('button', {textContent: label, className: this.#tab === id ? 'on' : '', onclick: () => {
       this.#tab = id;
