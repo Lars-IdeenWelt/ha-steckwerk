@@ -59,21 +59,26 @@ function trigger(raw) {
     t.trigger = t.platform;
     delete t.platform;
   }
-  map(t, 'for', secs);
+  // Nur hier ist die Schreibweise der Dauer egal, Geräteauslöser verlangen Stunden, Minuten, Sekunden
+  if (['state', 'numeric_state', 'template'].includes(t.trigger)) map(t, 'for', secs);
   if (t.for === 0) delete t.for;
   map(t, 'at', single);
   map(t, 'id', String);
   map(t, 'above', number);
   map(t, 'below', number);
-  map(t, 'to', single);
-  map(t, 'from', single);
+  if (t.trigger === 'state') {
+    map(t, 'to', single);
+    map(t, 'from', single);
+  }
+  map(t, 'tag_id', single);
+  map(t, 'event_type', single);
   if (t.trigger === 'time_pattern') map(t, 'minutes', String);
   if (t.trigger === 'sun') {
     map(t, 'offset', secs);
     if (t.offset === 0) delete t.offset;
   }
   // Mehrere Geräte in einem Auslöser wirken wie ein Auslöser je Gerät
-  if (['state', 'numeric_state'].includes(t.trigger) && Array.isArray(t.entity_id)) return t.entity_id.map((entity_id) => ({...t, entity_id}));
+  if (['state', 'numeric_state', 'zone'].includes(t.trigger) && Array.isArray(t.entity_id)) return t.entity_id.map((entity_id) => ({...t, entity_id}));
   if (t.trigger === 'time') return list(t.at).map((at) => ({...t, at: clock(at)}));
   return [t];
 }
@@ -95,9 +100,10 @@ function condition(raw) {
     }
     return {...c, conditions: kids};
   }
-  map(c, 'for', secs);
+  if (kind === 'state') map(c, 'for', secs);
   map(c, 'entity_id', single);
   map(c, 'state', single);
+  map(c, 'zone', single);
   map(c, 'above', number);
   map(c, 'below', number);
   const split = (...parts) => condition(group('and', parts));
@@ -267,7 +273,13 @@ export function importAutomation(config) {
     return vars.has(inner) ? block('variables_get', {VAR: {id: vars.get(inner)}}) : block('ha_v_template', {TEXT: inner});
   };
 
+  /** Deaktivierte Schritte: Block wie sonst auch, nur abgeschaltet. */
+  const off = (b) => ({...b, disabledReasons: ['MANUALLY_DISABLED']});
+  const flow = (data) => data ? yaml.dump(data, {flowLevel: 0, lineWidth: -1}).trim() : '';
+  const plain = (...values) => values.every((v) => v === undefined || typeof v === 'string');
+
   const triggerBlock = (t, id) => {
+    if (t.enabled === false) return off(triggerBlock(without(t, 'enabled'), id));
     const more = id ? {id} : {};
     if (id && t.id !== undefined) triggerIds[id] = t.id;
     const ENTITY = t.entity_id;
@@ -282,6 +294,11 @@ export function importAutomation(config) {
       () => t.trigger === 'time' && block('ha_t_time', {TIME: t.at.slice(0, 5)}),
       () => t.trigger === 'time_pattern' && block('ha_t_interval', {N: t.minutes.slice(1)}),
       () => t.trigger === 'sun' && block('ha_t_sun', {EVENT: t.event, OFFSET: Math.abs(t.offset || 0) / 60, SIGN: t.offset < 0 ? '-' : '+'}),
+      () => t.trigger === 'device' && block('ha_t_device', {DEVICE: t.device_id, WHAT: JSON.stringify(without(t, 'trigger', 'id', 'alias'))}),
+      () => t.trigger === 'zone' && plain(t.zone) && block('ha_t_zone', {ENTITY, ZONE: t.zone, EVENT: t.event}),
+      () => t.trigger === 'tag' && plain(t.tag_id) && block('ha_t_tag', {TAG: t.tag_id}),
+      () => t.trigger === 'mqtt' && plain(t.topic, t.payload) && block('ha_t_mqtt', {TOPIC: t.topic, PAYLOAD: t.payload || ''}),
+      () => t.trigger === 'event' && plain(t.event_type) && block('ha_t_event', {TYPE: t.event_type, DATA: flow(t.event_data)}),
       () => t.trigger === 'homeassistant' && block('ha_t_start'),
     ].map((make) => () => {
       const b = make();
@@ -298,6 +315,8 @@ export function importAutomation(config) {
       () => c.condition === 'not' && kids.length === 1 && block('logic_negate', {}, {BOOL: conditionBlock(kids[0])}),
       () => c.condition === 'state' && c.entity_id === 'sun.sun' && block('ha_c_sun', {STATE: c.state}),
       () => c.condition === 'state' && block('ha_c_state', {ENTITY: c.entity_id, STATE: c.state, OP: 'is'}),
+      () => c.condition === 'zone' && plain(c.entity_id, c.zone) && block('ha_c_zone', {ENTITY: c.entity_id, ZONE: c.zone}),
+      () => c.condition === 'device' && block('ha_c_device', {DEVICE: c.device_id, WHAT: JSON.stringify(without(c, 'condition', 'alias'))}),
       () => c.condition === 'trigger' && block('ha_c_trigger', {TRIGGER: Object.keys(triggerIds).find((k) => triggerIds[k] === c.id)}),
       () => c.condition === 'numeric_state' && block('ha_c_numeric', {ENTITY: c.entity_id, OP: LIMIT(c)[0], VALUE: LIMIT(c)[1]}),
       () => c.condition === 'time' && c.weekday && block('ha_c_weekday', Object.fromEntries(DAYS.map(([, d]) => [d, c.weekday.includes(d) ? 'TRUE' : 'FALSE']))),
@@ -331,14 +350,16 @@ export function importAutomation(config) {
       valueBlock('ha_a_climate', 'temperature'),
       valueBlock('ha_a_set', 'value'),
       valueBlock('ha_a_set', 'option'),
+      () => a.action === 'mqtt.publish' && plain(data.topic) && block('ha_a_mqtt', {TOPIC: data.topic, RETAIN: data.retain === true ? 'TRUE' : 'FALSE'}, {MESSAGE: value(data.payload)}),
       () => domain === 'cover' && ['open_cover', 'close_cover', 'stop_cover'].includes(service) && block('ha_a_cover', {ENTITY, OP: service}),
       () => ['scene', 'script'].includes(domain) && block('ha_a_run', {ENTITY}),
       valueBlock('ha_a_notify', 'message', {TARGET: a.action === 'notify.send_message' ? `entity:${ENTITY}` : a.action}, 'MESSAGE'),
-      () => block('ha_a_action', {ACTION: a.action, ENTITY, DATA: a.data ? yaml.dump(a.data, {flowLevel: 0, lineWidth: -1}).trim() : ''}),
+      () => block('ha_a_action', {ACTION: a.action, ENTITY, DATA: flow(a.data)}),
     ];
   };
 
   const actionBlock = (a) => {
+    if (a.enabled === false) return off(actionBlock(without(a, 'enabled')));
     const r = a.repeat;
     const DO = () => actionStack(r.sequence);
     const branches = (options, other) => block('controls_if', {}, {
@@ -354,6 +375,7 @@ export function importAutomation(config) {
       return block('ha_a_parallel', {}, {DO0: actionStack(first), DO1: others});
     };
     return choose('DO', a, 'action' in a ? callBlocks(a) : [
+      () => a.device_id && a.domain && a.type && block('ha_a_device', {DEVICE: a.device_id, WHAT: JSON.stringify(without(a, 'alias'))}),
       () => 'if' in a && branches([[a.if, a.then]], a.else),
       () => 'choose' in a && branches(a.choose.map((o) => [o.conditions, o.sequence]), a.default),
       () => r && 'count' in r && block('controls_repeat_ext', {}, {TIMES: value(r.count), DO: DO()}),

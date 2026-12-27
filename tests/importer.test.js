@@ -111,7 +111,7 @@ actions:
   - {wait_for_trigger: [{trigger: state, entity_id: a.b}], timeout: 30}
   - {stop: Fertig, error: true}
 trigger_variables: {q: 1}
-initial_state: true`, 5);
+initial_state: true`, 2);
   assert.equal(r.back.description, 'Meine Notiz');
   assert.equal(r.back.initial_state, true);
   assert.equal(r.back.actions[1].alias, 'Kurz warten');
@@ -156,6 +156,34 @@ actions:
 });
 
 test('Kennung eines YAML-Auslösers, Vorlagen als Ziel', () => {
-  const r = imp(`{alias: Y, triggers: [{trigger: mqtt, topic: a, id: m}], actions: [{if: [{condition: trigger, id: m}], then: [{action: light.turn_on, target: {entity_id: '{{ x }}'}}]}]}`, 2);
+  const r = imp(`{alias: Y, triggers: [{trigger: webhook, webhook_id: a, id: m}], actions: [{if: [{condition: trigger, id: m}], then: [{action: light.turn_on, target: {entity_id: '{{ x }}'}}]}]}`, 2);
   assert.ok(r.types.includes('ha_c_trigger'));
+});
+
+test('Blöcke aus Version 5', () => {
+  const r = imp(`
+alias: Fuenf
+triggers:
+  - {trigger: device, device_id: d1, domain: zha, type: remote_button_short_press, subtype: turn_on, id: taste}
+  - {platform: device, device_id: d2, domain: binary_sensor, type: opened, entity_id: abc, for: {hours: 0, minutes: 5, seconds: 0}, metadata: {secondary: false}}
+  - {trigger: zone, entity_id: [person.a, person.b], zone: zone.home, event: enter}
+  - {trigger: tag, tag_id: 123-abc}
+  - {trigger: mqtt, topic: a/b, payload: 'ON'}
+  - {trigger: event, event_type: zha_event, event_data: {command: 'on', args: [1, 2]}}
+  - {trigger: time, at: '06:00:00', enabled: false, id: frueh}
+conditions:
+  - {condition: zone, entity_id: person.a, zone: zone.home}
+  - {condition: device, device_id: d2, domain: binary_sensor, type: is_open, entity_id: abc}
+actions:
+  - {type: turn_on, device_id: d3, domain: light, entity_id: xyz, brightness_pct: 40}
+  - {action: mqtt.publish, data: {topic: a/b, payload: AUS, retain: true}}
+  - {action: light.turn_off, target: {entity_id: light.x}, enabled: false}
+  - {if: [{condition: trigger, id: frueh}], then: [{delay: 5, enabled: false}], enabled: false}`);
+  // Geräteauslöser verlangen die ausführliche Schreibweise der Dauer
+  assert.deepEqual(r.back.triggers[1].for, {hours: 0, minutes: 5, seconds: 0});
+});
+
+test('Dauer im YAML-Block eines Geräteauslösers bleibt unverändert', () => {
+  const r = imp(`{alias: D, triggers: [{trigger: neu.typ, for: {minutes: 5}}], actions: [{delay: 1}]}`, 1);
+  assert.deepEqual(r.back.triggers[0].for, {minutes: 5});
 });

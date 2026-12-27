@@ -8,7 +8,7 @@ Automationen aus Blöcken für Home Assistant, ähnlich wie Blockly in ioBroker.
 
 ## Was geht
 - **Beispiele** zum Loslegen, zum Beispiel Licht bei Bewegung oder Rollläden morgens und abends
-- **Auslöser:** Zustand, Messwert, Uhrzeit, Uhrzeit aus einem Helfer, Intervall, Sonne, Start von Home Assistant oder jede Bedingung
+- **Auslöser:** Zustand, Messwert, Uhrzeit, Uhrzeit aus einem Helfer, Intervall, Sonne, Taster und andere Geräteauslöser, Person kommt oder geht, NFC-Tag, MQTT, Ereignis, Start von Home Assistant oder jede Bedingung
 - **Ausgelöst durch:** je nach Auslöser etwas anderes tun
 - **Logik:** falls / sonst falls / sonst, und/oder/nicht, Vergleiche
 - **Schleifen:** wiederhole, solange/bis, zählen
@@ -16,7 +16,8 @@ Automationen aus Blöcken für Home Assistant, ähnlich wie Blockly in ioBroker.
 - **Aktionen:** Licht, Schalter, Rollladen, Heizung, Helfer, Szenen, Skripte, Nachrichten und jede andere HA-Aktion, auch für ganze Bereiche
 - **Warten und Ablauf:** auf Zeit, Zustand oder Ereignis warten, mehreres gleichzeitig ausführen
 - **Vorhandene Automationen öffnen:** auch solche, die im HA-Editor oder als YAML entstanden sind
-- **Duplizieren, als Datei sichern und laden:** im Menü ⋮ der Übersicht
+- **Schritte deaktivieren:** Rechtsklick auf den Block, am Handy lange drücken
+- **Duplizieren, frühere Fassungen öffnen, als Datei sichern:** im Menü ⋮ der Übersicht
 - **Funktionen:** Schritte einmal zusammenstecken und mehrfach benutzen, auch mit Parametern
 - **Am Handy bedienbar:** Blockleiste unten, Zoomen mit zwei Fingern
 - **Testlauf (▶) und Ablauf:** zeigt Schritt für Schritt, welche Blöcke gelaufen sind und welche Werte die Variablen hatten
@@ -46,6 +47,7 @@ In der `configuration.yaml` muss `automation: !include automations.yaml` stehen.
 - Automationen aus Blaupausen und solche außerhalb der `automations.yaml` lassen sich nicht öffnen.
 - Wurde eine Automation im HA-Editor geändert, bietet Steckwerk beim Öffnen an, die neue Fassung als Blöcke zu laden. Funktionen und lose Blöcke gehen dabei verloren.
 - Funktionen gelten nur innerhalb einer Automation, liefern keinen Wert zurück und dürfen sich nicht selbst aufrufen.
+- Beim Speichern merkt sich Steckwerk die letzten zehn früheren Fassungen je Automation.
 - Die Blöcke liegen in `/config/.storage/steckwerk` und sind damit in HA-Backups enthalten.
 
 ## Entwicklung

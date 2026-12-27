@@ -75,6 +75,18 @@ export function defineBlocks() {
     slot(b, ['✨ sobald gilt'], 'COND', 'Boolean', ['seit', [pos(0), 'FOR'], [unit(), 'UNIT']]));
   trigger('ha_t_interval', 'Löst regelmäßig aus.', (b) =>
     line(b, '🔁 alle', [new FieldDropdown(['1', '2', '5', '10', '15', '20', '30'].map((n) => [n, n])), 'N'], 'Minuten'));
+  const device = (part, ...before) => (b) =>
+    line(b, ...before, [new FieldPick('device'), 'DEVICE'], ':', [new FieldPick('automation', {part}), 'WHAT']);
+  const persons = (...d) => entity({domains: d});
+  const zone = () => new FieldPick('entity', {domains: ['zone'], value: 'zone.home'});
+  trigger('ha_t_device', 'Alles, was ein Gerät selbst meldet, zum Beispiel ein Tastendruck.', device('trigger', '🔘'));
+  trigger('ha_t_zone', 'Löst aus, wenn eine Person eine Zone betritt oder verlässt.', (b) =>
+    line(b, '📍', [persons('person', 'device_tracker'), 'ENTITY'], [new FieldDropdown([['betritt', 'enter'], ['verlässt', 'leave']]), 'EVENT'], [zone(), 'ZONE']));
+  trigger('ha_t_tag', 'Löst aus, wenn dieser NFC-Tag gescannt wird.', (b) => line(b, '🏷️ Tag', [new FieldPick('tag'), 'TAG'], 'gescannt'));
+  trigger('ha_t_mqtt', 'Löst bei einer MQTT-Nachricht aus. Ohne Inhalt bei jeder Nachricht zu diesem Thema.', (b) =>
+    line(b, '📨 MQTT', [new FieldTextInput('thema/unterthema'), 'TOPIC'], 'empfängt (leer = alles)', [new FieldTextInput(''), 'PAYLOAD']));
+  trigger('ha_t_event', 'Löst bei einem Ereignis von Home Assistant aus. Daten zum Beispiel: name: wert', (b) =>
+    line(b, '🛰️ Ereignis', [new FieldTextInput(''), 'TYPE'], 'mit Daten', [new FieldTextInput(''), 'DATA']));
   trigger('ha_t_sun', 'Löst bei Sonnenauf- oder -untergang aus, auf Wunsch versetzt.', (b) =>
     line(b, '🌅', [pos(0, 720), 'OFFSET'], 'Min.', [new FieldDropdown([['nach', '+'], ['vor', '-']]), 'SIGN'], [new FieldDropdown([['Sonnenuntergang', 'sunset'], ['Sonnenaufgang', 'sunrise']]), 'EVENT']));
   trigger('ha_t_start', 'Löst nach dem Start von Home Assistant aus.', (b) => line(b, '🏠 Home Assistant ist gestartet'));
@@ -90,6 +102,9 @@ export function defineBlocks() {
   condition('ha_c_weekday', 'Prüft den Wochentag.', (b) =>
     line(b, '📅 heute ist', ...DAYS.flatMap(([label, d]) => [label, [new FieldCheckbox(!['sat', 'sun'].includes(d)), d]])));
 
+  condition('ha_c_zone', 'Prüft, ob eine Person gerade in dieser Zone ist.', (b) =>
+    line(b, '📍', [persons('person', 'device_tracker'), 'ENTITY'], 'ist in', [zone(), 'ZONE']));
+  condition('ha_c_device', 'Eine Bedingung, die das Gerät selbst mitbringt.', device('condition', '🔘'));
   condition('ha_c_trigger', 'Prüft, welcher Auslöser die Automation gestartet hat. Beim Testlauf ist das keiner.', (b) =>
     line(b, '⚡ ausgelöst durch', [new FieldPick('trigger'), 'TRIGGER']));
 
@@ -109,6 +124,9 @@ export function defineBlocks() {
     slot(b, ['💾 setze Helfer', [entity({domains: ['input_number', 'input_text', 'input_select', 'number', 'text', 'select']}), 'ENTITY'], 'auf'], 'VALUE'));
   action('ha_a_run', 'device', 'Aktiviert eine Szene oder startet ein Skript.', (b) =>
     line(b, '🎬 starte Szene/Skript', [entity({domains: ['scene', 'script'], multi: true}), 'ENTITY']));
+  action('ha_a_device', 'device', 'Eine Aktion, die das Gerät selbst mitbringt.', device('action', '🔘'));
+  action('ha_a_mqtt', 'notify', 'Schickt eine MQTT-Nachricht. „merken“ hebt sie für später verbundene Geräte auf.', (b) =>
+    slot(b, ['📨 sende MQTT an', [new FieldTextInput('thema/unterthema'), 'TOPIC'], 'Inhalt'], 'MESSAGE', null, ['merken', [new FieldCheckbox(false), 'RETAIN']]));
   action('ha_a_action', 'device', 'Führt eine beliebige Home-Assistant-Aktion aus. Daten zum Beispiel: volume_level: 0.3', (b) => {
     line(b, '⚙️ Aktion', [new FieldPick('action'), 'ACTION']);
     line(b, 'Gerät (optional)', [entity({multi: true, areas: true}), 'ENTITY'], 'Daten', [new FieldTextInput(''), 'DATA']);
@@ -159,7 +177,7 @@ export function defineBlocks() {
   value('ha_v_time', 'text', 'String', 'Uhrzeit, Datum oder Wochentag von jetzt.', (b) =>
     line(b, 'aktuelle(s)', [new FieldDropdown([['Uhrzeit', 'time'], ['Datum', 'date'], ['Stunde', 'hour'], ['Wochentag', 'day']]), 'WHAT']));
   value('ha_v_trigger', 'text', null, 'Angaben zum Gerät, das ausgelöst hat. Bei Zeit-Auslösern und beim Testlauf leer.', (b) =>
-    line(b, 'Auslöser:', [new FieldDropdown([['neuer Zustand', 'to'], ['alter Zustand', 'from'], ['Name des Geräts', 'name']]), 'WHAT']));
+    line(b, 'Auslöser:', [new FieldDropdown([['neuer Zustand', 'to'], ['alter Zustand', 'from'], ['Name des Geräts', 'name'], ['Inhalt der MQTT-Nachricht', 'payload']]), 'WHAT']));
 }
 
 const cat = (name, style, ...items) => ({
@@ -177,13 +195,13 @@ export const FUNCTIONS = 'STECKWERK_FUNCTIONS';
 export const toolbox = {
   kind: 'categoryToolbox',
   contents: [
-    cat('Auslöser', 'trigger', 'ha_t_state', 'ha_t_from', 'ha_t_change', 'ha_t_numeric', 'ha_t_template', 'ha_t_time', 'ha_t_time_helper', 'ha_t_interval', 'ha_t_sun', 'ha_t_start', 'ha_t_yaml'),
+    cat('Auslöser', 'trigger', 'ha_t_state', 'ha_t_from', 'ha_t_change', 'ha_t_numeric', 'ha_t_device', 'ha_t_zone', 'ha_t_template', 'ha_t_time', 'ha_t_time_helper', 'ha_t_interval', 'ha_t_sun', 'ha_t_tag', 'ha_t_mqtt', 'ha_t_event', 'ha_t_start', 'ha_t_yaml'),
     cat('Logik', 'logic', 'controls_if', {type: 'controls_if', extraState: {hasElse: true}}, 'logic_operation', 'logic_negate', b('logic_compare', {A: n(1), B: n(1)}), 'logic_boolean'),
-    cat('Bedingungen', 'condition', 'ha_c_state', 'ha_c_numeric', 'ha_c_sun', 'ha_c_time', 'ha_c_weekday', 'ha_c_trigger', 'ha_c_yaml'),
-    cat('Geräte steuern', 'device', 'ha_a_switch', 'ha_a_area', b('ha_a_light', {VALUE: n(60)}), 'ha_a_cover', b('ha_a_position', {VALUE: n(50)}), b('ha_a_climate', {VALUE: n(21)}), b('ha_a_set', {VALUE: n(0)}), 'ha_a_run', 'ha_a_action', 'ha_a_yaml'),
+    cat('Bedingungen', 'condition', 'ha_c_state', 'ha_c_numeric', 'ha_c_sun', 'ha_c_time', 'ha_c_weekday', 'ha_c_zone', 'ha_c_device', 'ha_c_trigger', 'ha_c_yaml'),
+    cat('Geräte steuern', 'device', 'ha_a_switch', 'ha_a_area', b('ha_a_light', {VALUE: n(60)}), 'ha_a_cover', b('ha_a_position', {VALUE: n(50)}), b('ha_a_climate', {VALUE: n(21)}), b('ha_a_set', {VALUE: n(0)}), 'ha_a_run', 'ha_a_device', 'ha_a_action', 'ha_a_yaml'),
     cat('Warten & Ablauf', 'wait', b('ha_a_wait', {VALUE: n(3)}), 'ha_a_wait_until', 'ha_a_wait_trigger', 'ha_a_parallel', 'ha_a_stop'),
     cat('Schleifen', 'loop', b('controls_repeat_ext', {TIMES: n(3)}), 'controls_whileUntil', 'ha_a_until', b('controls_for', {FROM: n(1), TO: n(10), BY: n(1)})),
-    cat('Nachrichten', 'notify', b('ha_a_notify', {MESSAGE: t('Hallo!')})),
+    cat('Nachrichten', 'notify', b('ha_a_notify', {MESSAGE: t('Hallo!')}), b('ha_a_mqtt', {MESSAGE: t('ON')})),
     cat('Werte & Rechnen', 'math', 'math_number', 'ha_v_number', b('math_arithmetic', {A: n(1), B: n(1)}), b('ha_v_round', {VALUE: n(3.14)}), b('ha_v_minmax', {A: n(1), B: n(2)}), b('math_random_int', {FROM: n(1), TO: n(100)})),
     cat('Text', 'text', 'text', 'text_join', 'ha_v_state', 'ha_v_attr', 'ha_v_time', 'ha_v_trigger', 'ha_v_template'),
     {kind: 'category', name: 'Variablen', categorystyle: 'variable_category', custom: VARIABLES},

@@ -9,8 +9,11 @@ except ImportError:
 
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
+
+MAX_HISTORY = 10
 
 
 @callback
@@ -18,6 +21,7 @@ def async_register_commands(hass: HomeAssistant) -> None:
     """Alle Befehle anmelden."""
     websocket_api.async_register_command(hass, ws_list)
     websocket_api.async_register_command(hass, ws_get)
+    websocket_api.async_register_command(hass, ws_history)
     websocket_api.async_register_command(hass, ws_save)
     websocket_api.async_register_command(hass, ws_delete)
 
@@ -46,7 +50,20 @@ def ws_get(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     if (project := hass.data[DOMAIN]["projects"].get(msg["project_id"])) is None:
         connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Nicht gefunden")
         return
-    connection.send_result(msg["id"], project)
+    connection.send_result(
+        msg["id"], {key: project[key] for key in ("name", "workspace", "config")}
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/history", vol.Required("project_id"): str}
+)
+@callback
+def ws_history(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Frühere Fassungen eines Projekts, neueste zuerst."""
+    project = hass.data[DOMAIN]["projects"].get(msg["project_id"], {})
+    connection.send_result(msg["id"], project.get("history", []))
 
 
 @websocket_api.require_admin
@@ -64,8 +81,21 @@ def ws_get(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
 async def ws_save(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     """Ein Projekt speichern."""
     data = hass.data[DOMAIN]
+    old = data["projects"].get(msg["project_id"], {})
+    history = old.get("history", [])
+    if old and old["workspace"] != msg["workspace"]:
+        # Zeitpunkt, an dem diese Fassung abgelöst wurde
+        entry = {
+            "replaced": dt_util.utcnow().isoformat(),
+            "name": old["name"],
+            "workspace": old["workspace"],
+        }
+        history = [entry, *history][:MAX_HISTORY]
     data["projects"][msg["project_id"]] = {
-        key: msg[key] for key in ("name", "workspace", "config")
+        "name": msg["name"],
+        "workspace": msg["workspace"],
+        "config": msg["config"],
+        "history": history,
     }
     await data["store"].async_save(data["projects"])
     connection.send_result(msg["id"])

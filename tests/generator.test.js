@@ -61,9 +61,9 @@ test('fehlende Bedingung und fehlendes Gerät sind Fehler', () => {
   assert.equal(problems.filter((p) => p.level === 'error').length, 2);
 });
 
-test('lose Blöcke nur als Warnung, deaktivierte übersprungen', () => {
+test('lose Blöcke nur als Warnung, deaktivierte abgeschaltet', () => {
   const r = run(time, seq({...wait, disabledReasons: ['x']}, wait), [{...wait, x: 500}]);
-  assert.equal(r.config.actions.length, 1);
+  assert.deepEqual(r.config.actions.map((a) => a.enabled), [false, undefined]);
   assert.deepEqual(r.problems.map((p) => p.level), ['warning']);
 });
 
@@ -190,4 +190,17 @@ test('Bedingung als Auslöser ohne Variablen', () => {
 test('YAML-Bedingung innerhalb einer Rechnung meldet einen Fehler statt abzustürzen', () => {
   const and = block('logic_operation', {OP: 'AND'}, {A: block('ha_c_yaml', {YAML: 'condition: zone'}), B: dark});
   assert.ok(run(time, block('variables_set', X, {VALUE: and})).problems.some((p) => /Vorlage/.test(p.text)));
+});
+
+test('Deaktivierte Schritte bleiben erhalten, unfertige fallen weg', () => {
+  const off = (b) => ({...b, disabledReasons: ['MANUALLY_DISABLED']});
+  const {config, problems} = run(seq(time, off(block('ha_t_start'))), seq(off(wait), off(block('ha_a_switch')), wait));
+  assert.deepEqual(problems, []);
+  assert.deepEqual(config.triggers.map((t) => t.enabled), [undefined, false]);
+  assert.deepEqual(config.actions.map((a) => a.enabled), [false, undefined]);
+});
+
+test('Geräteblock ohne Auswahl meldet, was fehlt', () => {
+  assert.ok(run(block('ha_t_device'), wait).problems.some((p) => /kein Gerät/.test(p.text)));
+  assert.ok(run(block('ha_t_device', {DEVICE: 'x'}), wait).problems.some((p) => /kein Auslöser/.test(p.text)));
 });

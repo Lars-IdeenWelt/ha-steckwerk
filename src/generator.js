@@ -64,7 +64,8 @@ export function generate(workspace, alias) {
   const triggerId = (b) => {
     const id = f(b, 'TRIGGER');
     const start = starts.find((s) => s.id === id);
-    if (!start?.isEnabled()) {
+    if (start && !start.isEnabled()) problem(b, 'Der gewählte Auslöser ist deaktiviert.', 'warning');
+    if (!start) {
       problem(b, id ? 'Den gewählten Auslöser gibt es nicht mehr.' : 'Es ist noch kein Auslöser ausgewählt.');
       return '';
     }
@@ -97,7 +98,7 @@ export function generate(workspace, alias) {
       return '0';
     }
     if (!asExpr[b.type]) {
-      problem(b, 'Der YAML-Block funktioniert hier nicht. Nimm stattdessen den Block „Vorlage“.');
+      problem(b, 'Dieser Block funktioniert innerhalb von Rechnungen und Vergleichen nicht. Nimm stattdessen den Block „Vorlage“.');
       return '0';
     }
     const e = asExpr[b.type](b);
@@ -149,12 +150,17 @@ export function generate(workspace, alias) {
       time: 'now().strftime("%H:%M")', date: 'now().strftime("%d.%m.%Y")', hour: 'now().hour',
       day: '["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"][now().weekday()]',
     })[f(b, 'WHAT')],
-    ha_v_trigger: (b) => ({to: trig('to_state', 'state'), from: trig('from_state', 'state'), name: trig('to_state', 'name')})[f(b, 'WHAT')],
+    ha_v_trigger: (b) => ({to: trig('to_state', 'state'), from: trig('from_state', 'state'), name: trig('to_state', 'name'), payload: '(trigger.payload if trigger.payload is defined else "")'})[f(b, 'WHAT')],
 
     logic_compare: (b) => `(${expr(b, 'A')} ${OPS[f(b, 'OP')]} ${expr(b, 'B')})`,
     logic_operation: (b) => `(${expr(b, 'A')} ${f(b, 'OP').toLowerCase()} ${expr(b, 'B')})`,
     logic_negate: (b) => `(not ${expr(b, 'BOOL')})`,
     ha_c_trigger: (b) => `(trigger.id is defined and trigger.id == ${text(triggerId(b))})`,
+    ha_c_zone: (b) => {
+      const id = ent(b);
+      if (domainOf(id) !== 'person') problem(b, 'In Rechnungen und Vergleichen funktioniert dieser Block nur mit Personen.');
+      return `(${text(id)} in (state_attr(${text(f(b, 'ZONE'))}, "persons") or []))`;
+    },
     ha_c_state: (b) => `(${f(b, 'OP') === 'not' ? 'not ' : ''}is_state(${text(ent(b))}, ${text(st(b))}))`,
     ha_c_numeric: (b) => {
       const e = `states(${text(ent(b))})`;
@@ -169,12 +175,21 @@ export function generate(workspace, alias) {
     ha_c_weekday: (b) => `(now().isoweekday() in [${DAYS.map(([, d], i) => f(b, d) === 'TRUE' ? i + 1 : 0).filter(Boolean)}])`,
   };
 
-  /** Untereinander hängende Blöcke; deaktivierte werden übersprungen. */
+  /** Untereinander hängende Blöcke. */
   const chain = (b, triggers = false) => {
     const out = [];
     for (; b; b = b.getNextBlock()) {
-      if (!b.isEnabled()) continue;
-      if (b.type.startsWith('ha_t_') === triggers) out.push(...[one(b)].flat());
+      if (b.type.startsWith('ha_t_') === triggers) {
+        const before = problems.length;
+        const steps = [one(b)].flat();
+        if (!b.isEnabled()) {
+          // Deaktivierte Schritte bleiben in HA als solche erhalten, unfertige fallen weg
+          const broken = problems.splice(before).some((p) => p.level === 'error');
+          if (broken) continue;
+          for (const s of steps) s.enabled = false;
+        }
+        out.push(...steps);
+      } else if (!b.isEnabled()) continue;
       else problem(b, triggers ? 'Hier sind nur Auslöser erlaubt.' : 'Auslöser gehören nach oben unter „Wenn eines davon passiert“.');
     }
     return out;
@@ -199,6 +214,37 @@ export function generate(workspace, alias) {
     } catch { /* Meldung unten */ }
     problem(b, `Der YAML-Block enthält ${what === 'Aktion' ? 'keine gültige' : what === 'Bedingung' ? 'keine gültige' : 'keinen gültigen'} ${what}.`);
     return {};
+  };
+  const device = (b, part) => {
+    const id = f(b, 'DEVICE');
+    if (!id) problem(b, 'Es ist noch kein Gerät ausgewählt.');
+    else if (ctx.hass?.devices && !ctx.hass.devices[id]) problem(b, 'Dieses Gerät gibt es in Home Assistant nicht (mehr).', 'warning');
+    if (id && !f(b, 'WHAT')) problem(b, `Es ist noch ${part === 'trigger' ? 'kein Auslöser' : part === 'condition' ? 'keine Bedingung' : 'keine Aktion'} ausgewählt.`);
+    let what = {};
+    try {
+      what = JSON.parse(f(b, 'WHAT') || '{}');
+    } catch {
+      problem(b, 'Die Auswahl ist nicht lesbar. Bitte wähle neu aus.');
+    }
+    return {...(part !== 'action' && {[part]: 'device'}), ...what};
+  };
+  /** Daten in der Schreibweise "name: wert, name2: wert2". */
+  const dataOf = (b) => {
+    const text = f(b, 'DATA').trim();
+    if (!text) return undefined;
+    try {
+      const data = parseYaml(text.startsWith('{') ? text : `{${text}}`);
+      if (Object.values(data).includes(null)) throw new Error();
+      return data;
+    } catch {
+      problem(b, 'Die Daten sind nicht lesbar. Schreibweise: name: wert, name2: wert2');
+      return undefined;
+    }
+  };
+  const topic = (b) => {
+    if (!f(b, 'TOPIC').trim()) problem(b, 'Es fehlt das MQTT-Thema.');
+    if (ctx.hass?.services && !ctx.hass.services.mqtt) problem(b, 'MQTT ist in Home Assistant nicht eingerichtet.', 'warning');
+    return f(b, 'TOPIC').trim();
   };
   const active = []; // gerade eingesetzte Funktionen, gegen Endlosaufrufe
 
@@ -248,6 +294,19 @@ export function generate(workspace, alias) {
       const two = (n) => String(n).padStart(2, '0');
       return {trigger: 'sun', event: f(b, 'EVENT'), ...(m && {offset: `${f(b, 'SIGN')}${two(Math.floor(m / 60))}:${two(m % 60)}:00`})};
     },
+    ha_t_device: (b) => device(b, 'trigger'),
+    ha_t_zone: (b) => ({trigger: 'zone', entity_id: ent(b), zone: f(b, 'ZONE'), event: f(b, 'EVENT')}),
+    ha_t_tag: (b) => {
+      if (!f(b, 'TAG')) problem(b, 'Es ist noch kein Tag ausgewählt.');
+      return {trigger: 'tag', tag_id: f(b, 'TAG')};
+    },
+    ha_t_mqtt: (b) => ({trigger: 'mqtt', topic: topic(b), ...(f(b, 'PAYLOAD') && {payload: f(b, 'PAYLOAD')})}),
+    ha_t_event: (b) => {
+      const event_type = f(b, 'TYPE').trim();
+      const event_data = dataOf(b);
+      if (!event_type) problem(b, 'Es fehlt der Name des Ereignisses.');
+      return {trigger: 'event', event_type, ...(event_data && {event_data})};
+    },
     ha_t_start: () => ({trigger: 'homeassistant', event: 'start'}),
 
     ha_c_state: (b) => {
@@ -256,6 +315,8 @@ export function generate(workspace, alias) {
     },
     ha_c_numeric: (b) => ({condition: 'numeric_state', entity_id: ent(b), [f(b, 'OP')]: num(b, 'VALUE')}),
     ha_c_trigger: (b) => ({condition: 'trigger', id: triggerId(b)}),
+    ha_c_zone: (b) => ({condition: 'zone', entity_id: ent(b), zone: f(b, 'ZONE')}),
+    ha_c_device: (b) => device(b, 'condition'),
     ha_c_sun: (b) => ({condition: 'state', entity_id: 'sun.sun', state: f(b, 'STATE')}),
     ha_c_time: (b) => ({condition: 'time', after: `${f(b, 'AFTER')}:00`, before: `${f(b, 'BEFORE')}:00`}),
     ha_c_weekday: (b) => {
@@ -343,18 +404,10 @@ export function generate(workspace, alias) {
       const ids = id.split(',').filter(Boolean);
       ids.forEach((i) => known(b, i));
       if (!f(b, 'ACTION')) problem(b, 'Es ist noch keine Aktion ausgewählt.');
-      let data;
-      const text = f(b, 'DATA').trim();
-      if (text) {
-        try {
-          data = parseYaml(text.startsWith('{') ? text : `{${text}}`);
-          if (Object.values(data).includes(null)) throw new Error();
-        } catch {
-          problem(b, 'Die Daten sind nicht lesbar. Schreibweise: name: wert, name2: wert2');
-        }
-      }
-      return call(f(b, 'ACTION'), ids.length > 1 ? ids : id, data);
+      return call(f(b, 'ACTION'), ids.length > 1 ? ids : id, dataOf(b));
     },
+    ha_a_device: (b) => device(b, 'action'),
+    ha_a_mqtt: (b) => call('mqtt.publish', null, {topic: topic(b), payload: val(b, 'MESSAGE', {number: false}), ...(f(b, 'RETAIN') === 'TRUE' && {retain: true})}),
     ha_a_wait: (b) => ({delay: {[f(b, 'UNIT')]: val(b, 'VALUE', {min: 0})}}),
     ha_a_stop: () => ({stop: 'Beendet durch Steckwerk'}),
     ha_a_wait_until: (b) => ({
@@ -419,6 +472,7 @@ export function generate(workspace, alias) {
   };
   for (const t of config.triggers) if (triggerIds.has(ids.get(t))) t.id = triggerIds.get(ids.get(t));
   if (!config.triggers.length) problem(when, 'Es fehlt ein Auslöser.');
+  else if (config.triggers.every((t) => t.enabled === false)) problem(when, 'Alle Auslöser sind deaktiviert.', 'warning');
   if (!config.actions.length) problem(when, 'Unter „dann“ fehlt noch eine Aktion.');
   if (vars.size) {
     // Startwert für alle, sonst scheitert das Lesen vor dem ersten Setzen

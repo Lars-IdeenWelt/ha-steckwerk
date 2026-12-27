@@ -63,15 +63,18 @@ class SteckwerkPanel extends HTMLElement {
   #timer = 0;
 
   set hass(hass) {
-    const translated = this.#hass && this.#hass.formatEntityState !== hass.formatEntityState;
+    const translated = this.#hass && (this.#hass.formatEntityState !== hass.formatEntityState || this.#hass.localize !== hass.localize);
     this.#hass = ctx.hass = hass;
     // Übersetzungen können nach dem Öffnen eintreffen, dann die Beschriftungen erneuern
-    if (translated && this.#ws && !this.#ws.isDragging()) {
-      for (const b of this.#ws.getAllBlocks(false)) for (const i of b.inputList) for (const f of i.fieldRow) if (f instanceof FieldPick) f.forceRerender();
-    }
+    if (translated) this.#relabel();
     this.#applyTheme();
     if (this.#ready) this.#onStates();
     else if (this.isConnected) this.#start();
+  }
+
+  #relabel() {
+    if (!this.#ws || this.#ws.isDragging()) return;
+    for (const b of this.#ws.getAllBlocks(false)) for (const i of b.inputList) for (const f of i.fieldRow) if (f instanceof FieldPick) f.forceRerender();
   }
 
   set narrow(v) {
@@ -97,6 +100,12 @@ class SteckwerkPanel extends HTMLElement {
     // Übersetzungen der Zustände ("Erkannt", "Geschlossen" …) lädt HA sonst erst bei Bedarf
     await Promise.all(['entity_component', 'entity'].map((c) => this.#hass.loadBackendTranslation?.(c))).catch(() => {});
     await this.#showList();
+    // Namen in Geräteauslösern; sie nennen Entitäten nur mit interner Kennung
+    this.#hass.loadBackendTranslation?.('device_automation')?.catch(() => {});
+    this.#hass.callWS({type: 'config/entity_registry/list'}).then((all) => {
+      ctx.registry = new Map(all.map((e) => [e.id, e.entity_id]));
+      this.#relabel();
+    }).catch(() => {});
   }
 
   #applyTheme() {
@@ -231,17 +240,33 @@ class SteckwerkPanel extends HTMLElement {
   async #more(p) {
     const choice = await menu(p.name, [
       {label: 'Duplizieren', sub: 'Kopie öffnen, zum Beispiel für einen anderen Raum', value: 'copy'},
+      {label: 'Frühere Fassungen', sub: 'Einen älteren Stand wieder öffnen', value: 'history'},
       {label: 'Als Datei sichern', sub: 'Zum Aufheben oder Weitergeben', value: 'file'},
       {label: 'Löschen', value: 'delete'},
     ]);
     if (choice === 'delete') return this.#delete(p);
     if (!choice) return;
+    if (choice === 'history') return this.#history(p);
     try {
       const {name, workspace} = await this.#ws_('get', {project_id: p.id});
       if (choice === 'copy') return this.#create(`${name} (Kopie)`, workspace, true);
       const url = URL.createObjectURL(new Blob([JSON.stringify({steckwerk: 1, name, workspace}, null, 1)], {type: 'application/json'}));
       el('a', {href: url, download: `${name.replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'Automation'}.steckwerk.json`}).click();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (e) {
+      this.#toast(errorText(e), true);
+    }
+  }
+
+  async #history(p) {
+    try {
+      const all = await this.#ws_('history', {project_id: p.id});
+      if (!all.length) return this.#toast('Es gibt noch keine früheren Fassungen. Ab jetzt merkt sich Steckwerk beim Speichern die letzten zehn.');
+      const old = await menu('Frühere Fassungen', all.map((h) => ({label: `Bis ${new Date(h.replaced).toLocaleString('de-DE', {dateStyle: 'medium', timeStyle: 'short'})}`, sub: h.name, value: h})));
+      if (!old) return;
+      const current = await this.#ws_('get', {project_id: p.id});
+      this.#edit({id: p.id, config: current.config, name: old.name, workspace: old.workspace}, true);
+      this.#toast('Frühere Fassung geöffnet. Sie gilt erst, wenn du speicherst.');
     } catch (e) {
       this.#toast(errorText(e), true);
     }
@@ -353,7 +378,9 @@ class SteckwerkPanel extends HTMLElement {
       el('div', {className: 'be-body'}, host, side));
 
     this.#ws = Blockly.inject(host, {
-      toolbox, theme: makeTheme(this.#dark), renderer: 'thrasos', media: MEDIA, trashcan: true, sounds: false,
+      toolbox, theme: makeTheme(this.#dark), renderer: 'thrasos', media: MEDIA,
+      trashcan: !small, // am Handy löscht das Ziehen auf die Leiste
+      sounds: false,
       grid: {spacing: 24, length: 2, colour: '#8884'},
       // Am Handy: Leiste unten, Zoomen mit zwei Fingern
       horizontalLayout: small, toolboxPosition: small ? 'end' : 'start',
@@ -500,7 +527,7 @@ class SteckwerkPanel extends HTMLElement {
       block?.getSvgRoot().classList.add('be-ran');
       const result = s.result?.result;
       const values = (['variables_set', 'math_change'].includes(block?.type) ? Object.entries(s.changed_variables || {}) : []).filter(([k]) => k in vars).map(([k, v]) => `${vars[k]} = ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', ');
-      const mark = s.error ? '⛔' : result === true ? '✅' : result === false ? '❌' : '▸';
+      const mark = s.error ? '⛔' : s.result?.enabled === false ? '⏸️' : result === true ? '✅' : result === false ? '❌' : '▸';
       return el('button', {onclick: () => id && this.#focus(id)},
         `${mark} ${block ? label(block) : s.path}`,
         el('small', {textContent: [time(s.timestamp), values, s.error].filter(Boolean).join(' · ')}));
