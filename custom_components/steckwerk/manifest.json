@@ -1,0 +1,22 @@
+{
+  "domain": "steckwerk",
+  "name": "Steckwerk",
+  "codeowners": [
+    "@Lars-IdeenWelt"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "automation",
+    "config",
+    "frontend",
+    "http",
+    "panel_custom",
+    "websocket_api"
+  ],
+  "documentation": "https://github.com/Lars-IdeenWelt/ha-steckwerk",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/Lars-IdeenWelt/ha-steckwerk/issues",
+  "single_config_entry": true,
+  "version": "0.1.0"
+}
