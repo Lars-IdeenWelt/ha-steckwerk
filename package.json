@@ -2,6 +2,7 @@
   "name": "steckwerk",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "build": "esbuild src/panel.js --bundle --minify --format=esm --target=es2022 --loader:.css=text --legal-comments=linked --outfile=custom_components/steckwerk/frontend/panel.js && cp -r node_modules/blockly/media custom_components/steckwerk/frontend/",

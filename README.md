@@ -26,3 +26,6 @@ In der `configuration.yaml` muss `automation: !include automations.yaml` stehen.
 
 ## Entwicklung
 `npm install`, `npm run build` baut `frontend/panel.js`, `npm test` prüft die YAML-Erzeugung. Neue Blöcke: Aussehen in `src/blocks.js`, Übersetzung in `src/generator.js`.
+
+## Lizenz
+[MIT](LICENSE). Die mitgelieferten Bibliotheken (Blockly, js-yaml, Material Design Icons) stehen unter ihren [eigenen Lizenzen](custom_components/steckwerk/frontend/THIRD_PARTY_LICENSES.txt).
