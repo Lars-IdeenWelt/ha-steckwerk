@@ -4,10 +4,10 @@ import * as De from 'blockly/msg/de';
 import {mdiArrowLeft, mdiClose, mdiCodeBraces, mdiContentSave, mdiDotsVertical, mdiMenu, mdiPlay, mdiRedo, mdiToggleSwitch, mdiToggleSwitchOffOutline, mdiUndo} from '@mdi/js';
 import css from './style.css';
 import logo from './icon.svg';
-import {defineBlocks, emptyWorkspace, FUNCTIONS, makeTheme, migrate, toolbox, VARIABLES} from './blocks.js';
+import {defineBlocks, emptyWorkspace, FUNCTIONS, isScriptWorkspace, makeTheme, migrate, toolboxFor, VARIABLES} from './blocks.js';
 import {confirmDialog, el, menu, pick, promptDialog} from './dialogs.js';
 import {EXAMPLES} from './examples.js';
-import {blockText as label, ctx, FieldPick} from './fields.js';
+import {blockText as label, ctx, FieldPick, nameOf, scriptEntity, scriptId, stateLabel} from './fields.js';
 import {generate, toYaml} from './generator.js';
 import {canon, importAutomation} from './importer.js';
 
@@ -36,7 +36,41 @@ const icon = (path, label, onclick) => {
   b.append(svg);
   return b;
 };
-const configUrl = (id) => `config/automation/config/${encodeURIComponent(id)}`;
+/** Skripte heißen intern "script.<Kennung>", alles andere sind Automationen. */
+const scriptOf = (id) => id.startsWith('script.') ? id.slice(7) : null;
+const configUrl = (id) => scriptOf(id) !== null ? `config/script/config/${scriptOf(id)}` : `config/automation/config/${encodeURIComponent(id)}`;
+const slug = (name) => name.toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'skript';
+const CLIP = 'steckwerk_clip';
+registerClipboard();
+
+/** Kopieren und Einfügen im Kontextmenü, auch zwischen Automationen und am Handy. */
+function registerClipboard() {
+  Blockly.Msg.DUPLICATE_BLOCK = 'Duplizieren'; // heißt in Blockly sonst auch „Kopieren“
+  const {registry, ScopeType} = Blockly.ContextMenuRegistry;
+  const copy = (id, displayText, addNextBlocks, shown) => registry.register({
+    id, weight: 0.5, scopeType: ScopeType.BLOCK, displayText,
+    preconditionFn: ({block}) => !block.isInFlyout && !['ha_when', 'ha_script'].includes(block.type) && shown(block) ? 'enabled' : 'hidden',
+    callback: ({block}) => {
+      try {
+        localStorage.setItem(CLIP, JSON.stringify(Blockly.serialization.blocks.save(block, {addNextBlocks, saveIds: false})));
+      } catch { /* Speicher gesperrt */ }
+    },
+  });
+  copy('steckwerk_copy', 'Kopieren', false, () => true);
+  copy('steckwerk_copy_all', 'Mit allen darunter kopieren', true, (b) => !!b.getNextBlock());
+  registry.register({
+    id: 'steckwerk_paste', weight: 0, scopeType: ScopeType.WORKSPACE, displayText: 'Einfügen',
+    preconditionFn: () => localStorage.getItem(CLIP) ? 'enabled' : 'disabled',
+    callback: ({workspace}, _open, _select, location) => {
+      try {
+        const {x, y} = Blockly.utils.svgMath.screenToWsCoordinates(workspace, location);
+        Blockly.serialization.blocks.append({...JSON.parse(localStorage.getItem(CLIP)), x, y}, workspace, {recordUndo: true});
+      } catch (e) {
+        confirmDialog('Einfügen nicht möglich', errorText(e), 'OK', 'Schließen');
+      }
+    },
+  });
+}
 const errorText = (e) => e?.body?.message || e?.message || e?.error || String(e);
 
 const RESULT = {
@@ -44,7 +78,7 @@ const RESULT = {
   cancelled: 'abgebrochen, zum Beispiel durch einen Neustart', failed_single: 'nicht gestartet, weil noch ein Durchlauf lief', failed_max_runs: 'nicht gestartet, weil zu viele Durchläufe liefen',
 };
 /** Nur das, was den Ablauf bestimmt. */
-const core = (c) => canon({triggers: c.triggers, conditions: c.conditions || [], actions: c.actions, mode: c.mode || 'single'});
+const core = (c) => canon({sequence: c.sequence, triggers: c.triggers, conditions: c.conditions || [], actions: c.actions, mode: c.mode || 'single'});
 
 class SteckwerkPanel extends HTMLElement {
   #hass;
@@ -61,6 +95,9 @@ class SteckwerkPanel extends HTMLElement {
   #trace = null; // letzter Ablauf, wie HA ihn liefert; false = keiner vorhanden
   #traceKey = '';
   #timer = 0;
+  #checks = []; // Bedingungen im aktuellen Stand
+  #now = new Map(); // Bedingung als Text -> true, false oder null (nicht prüfbar)
+  #nowTimer = 0;
 
   set hass(hass) {
     const translated = this.#hass && (this.#hass.formatEntityState !== hass.formatEntityState || this.#hass.localize !== hass.localize);
@@ -104,7 +141,9 @@ class SteckwerkPanel extends HTMLElement {
     this.#hass.loadBackendTranslation?.('device_automation')?.catch(() => {});
     this.#hass.callWS({type: 'config/entity_registry/list'}).then((all) => {
       ctx.registry = new Map(all.map((e) => [e.id, e.entity_id]));
+      ctx.scripts = new Map(all.filter((e) => e.platform === 'script').map((e) => [e.unique_id, e.entity_id]));
       this.#relabel();
+      if (!this.#project) this.#renderList();
     }).catch(() => {});
   }
 
@@ -133,12 +172,14 @@ class SteckwerkPanel extends HTMLElement {
   }
 
   #entity(id) {
+    if (scriptOf(id) !== null) return this.#hass.states[scriptEntity(scriptOf(id))];
     return Object.values(this.#hass.states).find((s) => s.entity_id.startsWith('automation.') && s.attributes.id === id);
   }
 
   #status(p) {
     if (!p.published) return 'Entwurf – läuft noch nicht';
     const s = this.#entity(p.id)?.state;
+    if (scriptOf(p.id) !== null) return {on: 'Läuft gerade', off: 'Bereit', unavailable: 'Fehlerhaft – bitte öffnen und prüfen'}[s] || 'In Home Assistant nicht gefunden';
     return {on: 'Aktiv', off: 'Ausgeschaltet', unavailable: 'Fehlerhaft – bitte öffnen und prüfen'}[s] || 'In Home Assistant nicht gefunden';
   }
 
@@ -151,6 +192,7 @@ class SteckwerkPanel extends HTMLElement {
         this.#traceKey = key;
         if (this.#tab === 'trace') this.#loadTrace();
       }
+      if (this.#tab === 'now') this.#loadNow();
       return;
     }
     if (this.#projects.map((p) => this.#status(p)).join() !== this.#listKey) this.#renderList();
@@ -176,8 +218,8 @@ class SteckwerkPanel extends HTMLElement {
       const s = p.published && this.#entity(p.id);
       const on = s?.state === 'on';
       return el('div', {className: 'be-project'},
-        el('button', {className: 'open', onclick: () => this.#open(p.id)}, p.name, el('small', {textContent: this.#status(p)})),
-        s ? icon(on ? mdiToggleSwitch : mdiToggleSwitchOffOutline, `${p.name} ${on ? 'ausschalten' : 'einschalten'}`, () => this.#toggle(s, on)) : null,
+        el('button', {className: 'open', onclick: () => this.#open(p.id)}, p.name, el('small', {textContent: `${scriptOf(p.id) !== null ? '📜 Skript · ' : ''}${this.#status(p)}`})),
+        s && scriptOf(p.id) === null ? icon(on ? mdiToggleSwitch : mdiToggleSwitchOffOutline, `${p.name} ${on ? 'ausschalten' : 'einschalten'}`, () => this.#toggle(s, on)) : null,
         icon(mdiDotsVertical, `Mehr zu ${p.name}`, () => this.#more(p)));
     });
     const empty = this.#projects.length ? 'Nichts gefunden.' : 'Noch keine Automation. Lege oben rechts die erste an.';
@@ -209,7 +251,7 @@ class SteckwerkPanel extends HTMLElement {
   }
 
   async #delete(p) {
-    if (!await confirmDialog(`„${p.name}“ löschen?`, 'Die Blöcke und die zugehörige Automation in Home Assistant werden endgültig gelöscht.', 'Löschen')) return;
+    if (!await confirmDialog(`„${p.name}“ löschen?`, scriptOf(p.id) === null ? 'Die Blöcke und die zugehörige Automation in Home Assistant werden endgültig gelöscht.' : 'Die Blöcke und das zugehörige Skript in Home Assistant werden endgültig gelöscht. Automationen, die es starten, laufen dann auf einen Fehler.', 'Löschen')) return;
     try {
       if (this.#entity(p.id)) await this.#hass.callApi('DELETE', configUrl(p.id));
       await this.#ws_('delete', {project_id: p.id});
@@ -225,6 +267,7 @@ class SteckwerkPanel extends HTMLElement {
   async #new() {
     const choice = await menu('Neue Automation', [
       {label: 'Leer anfangen', value: {name: 'Neue Automation', workspace: emptyWorkspace()}},
+      {label: 'Neues Skript', sub: 'Ein Ablauf, den mehrere Automationen gemeinsam nutzen', value: {name: 'Neues Skript', workspace: emptyWorkspace('ha_script')}},
       ...EXAMPLES.map((e) => ({label: `Beispiel: ${e.name}`, sub: e.text, value: e})),
       {label: 'Aus Datei laden', sub: 'Eine mit „Als Datei sichern“ gespeicherte Automation', value: 'file'},
     ]);
@@ -233,8 +276,19 @@ class SteckwerkPanel extends HTMLElement {
   }
 
   /** Neues Projekt öffnen; mit Inhalt gilt es gleich als ungespeichert. */
-  #create(name, workspace, filled = false) {
-    this.#edit({id: String(Date.now()), name, workspace: structuredClone(workspace), config: null}, !!filled);
+  async #create(name, workspace, filled = false) {
+    let id = String(Date.now());
+    if (isScriptWorkspace(workspace)) {
+      // Der Name bestimmt die Kennung, unter der andere Automationen das Skript starten
+      name = (await promptDialog('Wie soll das Skript heißen?', name.slice(0, 60)))?.trim();
+      if (!name) return;
+      const base = slug(name);
+      const taken = (k) => this.#projects.some((p) => p.id === `script.${k}`) || ctx.scripts.has(k) || this.#hass.states[`script.${k}`] || this.#hass.services.script?.[k];
+      let key = base;
+      for (let i = 2; taken(key); i++) key = `${base}_${i}`;
+      id = `script.${key}`;
+    }
+    this.#edit({id, name, workspace: structuredClone(workspace), config: null}, !!filled);
   }
 
   async #more(p) {
@@ -249,7 +303,7 @@ class SteckwerkPanel extends HTMLElement {
     if (choice === 'history') return this.#history(p);
     try {
       const {name, workspace} = await this.#ws_('get', {project_id: p.id});
-      if (choice === 'copy') return this.#create(`${name} (Kopie)`, workspace, true);
+      if (choice === 'copy') return await this.#create(`${name} (Kopie)`, workspace, true);
       const url = URL.createObjectURL(new Blob([JSON.stringify({steckwerk: 1, name, workspace}, null, 1)], {type: 'application/json'}));
       el('a', {href: url, download: `${name.replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'Automation'}.steckwerk.json`}).click();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
@@ -277,7 +331,7 @@ class SteckwerkPanel extends HTMLElement {
       try {
         const {steckwerk, name, workspace} = JSON.parse(await input.files[0].text());
         if (!steckwerk || typeof name !== 'string' || !workspace?.blocks) throw new Error();
-        this.#create(name.slice(0, 200), workspace, true);
+        await this.#create(name.slice(0, 200), workspace, true);
       } catch {
         this.#toast('Das ist keine Steckwerk-Datei.', true);
       }
@@ -290,16 +344,20 @@ class SteckwerkPanel extends HTMLElement {
     const own = new Set(this.#projects.map((p) => p.id));
     const items = Object.values(this.#hass.states)
       .filter((s) => s.entity_id.startsWith('automation.') && s.attributes.id && !own.has(String(s.attributes.id)))
-      .map((s) => ({value: String(s.attributes.id), label: s.attributes.friendly_name || s.entity_id, sub: s.entity_id}));
-    if (!items.length) return this.#toast('Es gibt keine weiteren Automationen, die sich öffnen lassen.');
-    const id = await pick({title: 'Automation als Blöcke öffnen', items, value: ''});
+      .map((s) => ({value: String(s.attributes.id), label: s.attributes.friendly_name || s.entity_id, sub: s.entity_id, group: 'Automationen'}));
+    for (const s of Object.values(this.#hass.states)) {
+      const id = `script.${scriptId(s.entity_id)}`;
+      if (s.entity_id.startsWith('script.') && !own.has(id)) items.push({value: id, label: s.attributes.friendly_name || s.entity_id, sub: s.entity_id, group: 'Skripte', right: 'Skript'});
+    }
+    if (!items.length) return this.#toast('Es gibt nichts weiter, das sich öffnen lässt.');
+    const id = await pick({title: 'Automation oder Skript als Blöcke öffnen', items, value: '', all: 'Alle'});
     if (id === null) return;
     try {
       const config = await this.#read(configUrl(id));
-      if (!config) return this.#toast('Diese Automation steht nicht in der automations.yaml und lässt sich hier nicht bearbeiten.', true);
-      if (config.use_blueprint) return this.#toast('Diese Automation beruht auf einer Blaupause. Wandle sie in Home Assistant zuerst über „Kontrolle übernehmen“ um.', true);
+      if (!config) return this.#toast('Das steht nicht in der automations.yaml oder scripts.yaml und lässt sich hier nicht bearbeiten.', true);
+      if (config.use_blueprint) return this.#toast('Das beruht auf einer Blaupause. Wandle es in Home Assistant zuerst über „Kontrolle übernehmen“ um.', true);
       const {workspace, yamlBlocks, exact} = importAutomation(config);
-      if (!exact) return this.#toast('Diese Automation lässt sich nicht ohne Verluste in Blöcke umwandeln. Es wurde nichts geändert.', true);
+      if (!exact) return this.#toast('Das lässt sich nicht ohne Verluste in Blöcke umwandeln. Es wurde nichts geändert.', true);
       this.#edit({id, name: config.alias || id, workspace, config});
       this.#toast(`Geöffnet. In Home Assistant ändert sich erst beim Speichern etwas.${yamlBlocks ? ` ${yamlBlocks === 1 ? 'Ein Teil bleibt' : `${yamlBlocks} Teile bleiben`} als YAML-Block.` : ''}`);
     } catch (e) {
@@ -356,7 +414,7 @@ class SteckwerkPanel extends HTMLElement {
     const small = this.#narrow || window.innerWidth <= 800;
     this.classList.toggle('be-small', small);
     const side = el('div', {className: 'be-side', hidden: small});
-    const name = el('input', {className: 'be-name', value: p.name, 'aria-label': 'Name der Automation', maxLength: 200, oninput: () => {
+    const name = el('input', {className: 'be-name', value: p.name, 'aria-label': 'Name', maxLength: 200, oninput: () => {
       p.name = name.value;
       this.#changed();
     }});
@@ -378,7 +436,7 @@ class SteckwerkPanel extends HTMLElement {
       el('div', {className: 'be-body'}, host, side));
 
     this.#ws = Blockly.inject(host, {
-      toolbox, theme: makeTheme(this.#dark), renderer: 'thrasos', media: MEDIA,
+      toolbox: toolboxFor(isScriptWorkspace(p.workspace)), theme: makeTheme(this.#dark), renderer: 'thrasos', media: MEDIA,
       trashcan: !small, // am Handy löscht das Ziehen auf die Leiste
       sounds: false,
       grid: {spacing: 24, length: 2, colour: '#8884'},
@@ -440,19 +498,21 @@ class SteckwerkPanel extends HTMLElement {
     const {config, problems} = generated;
     // Ihr Text folgt dem gewählten Auslöser
     for (const b of this.#ws.getBlocksByType('ha_c_trigger')) b.getField('TRIGGER').forceRerender();
-    for (const n of this.querySelectorAll('.be-ran')) n.classList.remove('be-ran');
+    this.#checks = generated.checks;
+    for (const n of this.querySelectorAll('.be-ran,.be-true,.be-false')) n.classList.remove('be-ran', 'be-true', 'be-false');
     const tab = (id, label) => el('button', {textContent: label, className: this.#tab === id ? 'on' : '', onclick: () => {
       this.#tab = id;
       this.#renderSide();
       if (id === 'trace') this.#loadTrace();
+      if (id === 'now') this.#loadNow();
     }});
     const shown = config && Object.fromEntries(Object.entries(config).filter(([k, v]) => k !== 'conditions' || v.length));
     this.querySelector('.be-side').replaceChildren(
-      el('div', {className: 'be-tabs'}, tab('yaml', 'YAML'), tab('problems', `Probleme (${problems.length})`), tab('trace', 'Ablauf'),
+      el('div', {className: 'be-tabs'}, tab('yaml', 'YAML'), tab('problems', `Probleme (${problems.length})`), tab('trace', 'Ablauf'), tab('now', 'Jetzt'),
         this.classList.contains('be-small') ? icon(mdiClose, 'Schließen', () => {
           this.querySelector('.be-side').hidden = true;
         }) : null),
-      this.#tab === 'trace' ? this.#traceView(generated) : this.#tab === 'yaml' ? el('pre', {textContent: shown ? toYaml(shown) : ''}) :
+      this.#tab === 'trace' ? this.#traceView(generated) : this.#tab === 'now' ? this.#nowView(generated) : this.#tab === 'yaml' ? el('pre', {textContent: shown ? toYaml(shown) : ''}) :
         el('div', {className: 'be-problems'}, ...(problems.length ? problems.map((p) => el('button', {
           textContent: `${p.level === 'error' ? '⛔' : '⚠️'} ${p.text}`,
           onclick: () => this.#focus(p.id),
@@ -471,13 +531,13 @@ class SteckwerkPanel extends HTMLElement {
   async #test() {
     const p = this.#project;
     if (this.#dirty || !p.config) {
-      if (!await confirmDialog('Vor dem Test speichern?', 'Getestet wird die gespeicherte Automation. Der Test schaltet deine echten Geräte.', 'Speichern und testen')) return;
+      if (!await confirmDialog('Vor dem Test speichern?', 'Getestet wird die gespeicherte Fassung. Der Test schaltet deine echten Geräte.', 'Speichern und testen')) return;
       if (!await this.#save()) return;
     }
     // Nach dem ersten Speichern braucht HA einen Moment, bis die Automation da ist
     for (let i = 0; i < 20 && !this.#entity(p.id); i++) await new Promise((r) => setTimeout(r, 250));
     const entity = this.#entity(p.id);
-    if (!entity) return this.#toast('Home Assistant hat die Automation nicht geladen.', true);
+    if (!entity) return this.#toast('Home Assistant hat die gespeicherte Fassung nicht geladen.', true);
     if (this.#project !== p) return;
     this.#tab = 'trace';
     this.querySelector('.be-side').hidden = false;
@@ -485,7 +545,8 @@ class SteckwerkPanel extends HTMLElement {
     this.#renderSide();
     try {
       // Kehrt erst zurück, wenn alles durchgelaufen ist; deshalb nicht darauf warten
-      this.#hass.callService('automation', 'trigger', {entity_id: entity.entity_id, skip_condition: true})
+      (scriptOf(p.id) === null ? this.#hass.callService('automation', 'trigger', {entity_id: entity.entity_id, skip_condition: true}) :
+        this.#hass.callService('script', 'turn_on', {entity_id: entity.entity_id}))
         .catch((e) => this.#toast(`Fehler im Testlauf: ${errorText(e)}`, true));
       setTimeout(() => this.#project === p && this.#loadTrace(), 500);
     } catch (e) {
@@ -493,12 +554,52 @@ class SteckwerkPanel extends HTMLElement {
     }
   }
 
+  /** Bedingungen von HA prüfen lassen, höchstens einmal je Sekunde. */
+  #loadNow() {
+    if (this.#nowTimer) return;
+    this.#nowTimer = setTimeout(async () => {
+      const list = this.#checks.filter((c) => !this.#depends(c.id)).slice(0, 40);
+      const now = new Map(await Promise.all(list.map(async (c) => [canon(c.config),
+        await this.#hass.callWS({type: 'test_condition', condition: c.config}).then((r) => r.result === true, () => null)])));
+      this.#nowTimer = 0;
+      if (this.#tab !== 'now' || !this.#ws || this.#ws.isDragging()) return;
+      this.#now = now;
+      this.#renderSide();
+    }, this.#now.size ? 1000 : 0);
+  }
+
+  /** Variablen und Auslöser gibt es nur während eines Durchlaufs. */
+  #depends(id) {
+    return this.#ws?.getBlockById(id)?.getDescendants(false).some((b) => ['variables_get', 'ha_c_trigger', 'ha_v_trigger', 'ha_v_field'].includes(b.type));
+  }
+
+  #nowView({checks}) {
+    const rows = checks.filter((c, i) => checks.findIndex((x) => x.id === c.id) === i).map((c) => {
+      const block = this.#ws.getBlockById(c.id);
+      const depends = this.#depends(c.id);
+      const result = depends ? null : this.#now.get(canon(c.config));
+      if (typeof result === 'boolean') block.getSvgRoot().classList.add(result ? 'be-true' : 'be-false');
+      return el('button', {onclick: () => this.#focus(c.id)}, `${result === true ? '✅' : result === false ? '❌' : '➖'} ${label(block)}`,
+        el('small', {textContent: result === true ? 'trifft gerade zu' : result === false ? 'trifft gerade nicht zu' : depends ? 'steht erst fest, wenn es läuft' : result === null ? 'lässt sich gerade nicht prüfen' : 'wird geprüft …'}));
+    });
+    const used = new Set(this.#ws.getAllBlocks(false).flatMap((b) => (b.getFieldValue('ENTITY') || '').split(',')).filter((id) => this.#hass.states[id]));
+    const devices = [...used].map((id) => {
+      const s = this.#hass.states[id];
+      const unit = s.attributes.unit_of_measurement;
+      return el('p', {}, nameOf(id), el('small', {textContent: unit ? `${s.state} ${unit}` : stateLabel(id, s.state)}));
+    });
+    return el('div', {className: 'be-problems'},
+      el('h3', {textContent: 'Bedingungen'}), ...(rows.length ? rows : [el('p', {textContent: 'Hier gibt es keine Bedingungen.'})]),
+      el('h3', {textContent: 'Geräte'}), ...(devices.length ? devices : [el('p', {textContent: 'Noch kein Gerät ausgewählt.'})]));
+  }
+
   async #loadTrace() {
     clearTimeout(this.#timer);
     const p = this.#project;
     if (!p) return;
     try {
-      const at = {domain: 'automation', item_id: p.id};
+      const script = scriptOf(p.id);
+      const at = script === null ? {domain: 'automation', item_id: p.id} : {domain: 'script', item_id: script};
       const runs = await this.#hass.callWS({type: 'trace/list', ...at});
       const last = runs.sort((a, b) => a.timestamp.start < b.timestamp.start ? 1 : -1)[0];
       const trace = last ? await this.#hass.callWS({type: 'trace/get', ...at, run_id: last.run_id}) : false;
@@ -545,7 +646,7 @@ class SteckwerkPanel extends HTMLElement {
     const p = this.#project;
     const button = this.querySelector('.be-save');
     if (!p.name.trim()) {
-      this.#toast('Bitte gib der Automation einen Namen.', true);
+      this.#toast('Bitte gib einen Namen ein.', true);
       return false;
     }
     Blockly.hideChaff();
@@ -579,7 +680,7 @@ class SteckwerkPanel extends HTMLElement {
       } else {
         this.#toast('Gespeichert.');
         setTimeout(() => {
-          if (!this.#entity(p.id)) this.#toast('Gespeichert, aber Home Assistant hat die Automation nicht geladen. Steht „automation: !include automations.yaml“ in der configuration.yaml?', true);
+          if (!this.#entity(p.id)) this.#toast(`Gespeichert, aber Home Assistant hat sie nicht geladen. Steht „${scriptOf(p.id) === null ? 'automation: !include automations.yaml' : 'script: !include scripts.yaml'}“ in der configuration.yaml?`, true);
         }, 5000);
       }
       return !errors;
@@ -612,7 +713,10 @@ class SteckwerkPanel extends HTMLElement {
     clearTimeout(this.#timer);
     this.#trace = null;
     this.#traceKey = '';
-    if (this.#tab === 'trace') this.#tab = 'yaml';
+    clearTimeout(this.#nowTimer);
+    this.#nowTimer = 0;
+    this.#now = new Map();
+    if (['trace', 'now'].includes(this.#tab)) this.#tab = 'yaml';
     this.#ws?.dispose();
     this.#ws = null;
     this.#project = null;

@@ -1,7 +1,7 @@
 import * as Blockly from 'blockly/core';
 import yaml from 'js-yaml';
 import {DAYS} from './blocks.js';
-import {areaId, ctx, domainOf, parseYaml, triggersOf} from './fields.js';
+import {areaId, ctx, domainOf, parseYaml, scriptId, triggersOf} from './fields.js';
 
 const TURN = ['light', 'switch', 'input_boolean', 'fan', 'humidifier', 'siren', 'remote', 'automation'];
 
@@ -15,7 +15,10 @@ export function generate(workspace, alias) {
     if (!problems.some((p) => p.id === block.id && p.text === text)) problems.push({id: block.id, text, level});
   };
   const top = workspace.getTopBlocks(true);
-  const when = top.find((b) => b.type === 'ha_when');
+  const when = top.find((b) => ['ha_when', 'ha_script'].includes(b.type));
+  const script = when?.type === 'ha_script';
+  const fields = new Set(); // Angaben, die das Skript benutzt
+  const checks = []; // Bedingungen für die Ansicht „Jetzt“
   let meta = {}; // beim Import gemerkt: Angaben ohne Block und die ursprünglichen Variablennamen
   try {
     meta = JSON.parse(when?.data || '{}');
@@ -63,6 +66,10 @@ export function generate(workspace, alias) {
   }
   const triggerId = (b) => {
     const id = f(b, 'TRIGGER');
+    if (script) {
+      problem(b, 'In einem Skript gibt es keinen Auslöser.');
+      return '';
+    }
     const start = starts.find((s) => s.id === id);
     if (start && !start.isEnabled()) problem(b, 'Der gewählte Auslöser ist deaktiviert.', 'warning');
     if (!start) {
@@ -102,7 +109,7 @@ export function generate(workspace, alias) {
       return '0';
     }
     const e = asExpr[b.type](b);
-    return number && ['ha_v_attr', 'ha_v_trigger'].includes(b.type) ? `(${e} | float(0))` : e;
+    return number && ['ha_v_attr', 'ha_v_trigger', 'ha_v_field'].includes(b.type) ? `(${e} | float(0))` : e;
   };
   /** Feste Werte direkt, alles andere als Vorlage. */
   const val = (parent, name, {min = -Infinity, max = Infinity, number = true} = {}) => {
@@ -150,7 +157,13 @@ export function generate(workspace, alias) {
       time: 'now().strftime("%H:%M")', date: 'now().strftime("%d.%m.%Y")', hour: 'now().hour',
       day: '["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"][now().weekday()]',
     })[f(b, 'WHAT')],
-    ha_v_trigger: (b) => ({to: trig('to_state', 'state'), from: trig('from_state', 'state'), name: trig('to_state', 'name'), payload: '(trigger.payload if trigger.payload is defined else "")'})[f(b, 'WHAT')],
+    ha_v_field: (b) => {
+      if (!script) problem(b, 'Angaben gibt es nur in Skripten.');
+      const other = f(b, 'DEFAULT').trim();
+      fields.add(f(b, 'NAME'));
+      return `(${f(b, 'NAME')} | default(${other !== '' && !isNaN(other) ? literal(Number(other)) : text(other)}))`;
+    },
+    ha_v_trigger: (b) => (script && problem(b, 'In einem Skript gibt es keinen Auslöser.'), {to: trig('to_state', 'state'), from: trig('from_state', 'state'), name: trig('to_state', 'name'), payload: '(trigger.payload if trigger.payload is defined else "")'}[f(b, 'WHAT')]),
 
     logic_compare: (b) => `(${expr(b, 'A')} ${OPS[f(b, 'OP')]} ${expr(b, 'B')})`,
     logic_operation: (b) => `(${expr(b, 'A')} ${f(b, 'OP').toLowerCase()} ${expr(b, 'B')})`,
@@ -190,7 +203,7 @@ export function generate(workspace, alias) {
         }
         out.push(...steps);
       } else if (!b.isEnabled()) continue;
-      else problem(b, triggers ? 'Hier sind nur Auslöser erlaubt.' : 'Auslöser gehören nach oben unter „Wenn eines davon passiert“.');
+      else problem(b, triggers ? 'Hier sind nur Auslöser erlaubt.' : script ? 'In einem Skript gibt es keine Auslöser, nur bei „warte, bis eines davon passiert“.' : 'Auslöser gehören nach oben unter „Wenn eines davon passiert“.');
     }
     return out;
   };
@@ -406,6 +419,11 @@ export function generate(workspace, alias) {
       if (!f(b, 'ACTION')) problem(b, 'Es ist noch keine Aktion ausgewählt.');
       return call(f(b, 'ACTION'), ids.length > 1 ? ids : id, dataOf(b));
     },
+    ha_a_script: (b) => {
+      const id = ent(b);
+      const data = dataOf(b);
+      return f(b, 'WAIT') === 'go' ? call('script.turn_on', id, data && {variables: data}) : call(`script.${scriptId(id)}`, null, data);
+    },
     ha_a_device: (b) => device(b, 'action'),
     ha_a_mqtt: (b) => call('mqtt.publish', null, {topic: topic(b), payload: val(b, 'MESSAGE', {number: false}), ...(f(b, 'RETAIN') === 'TRUE' && {retain: true})}),
     ha_a_wait: (b) => ({delay: {[f(b, 'UNIT')]: val(b, 'VALUE', {min: 0})}}),
@@ -440,6 +458,7 @@ export function generate(workspace, alias) {
     const alias = b.getCommentText()?.trim();
     if (alias && !Array.isArray(step)) step = {alias, ...step};
     for (const s of [step].flat()) if (!ids.has(s)) ids.set(s, b.id);
+    if (b.outputConnection) checks.push({id: b.id, config: step});
     return step;
   };
   const serviceDomain = (id) => {
@@ -450,9 +469,9 @@ export function generate(workspace, alias) {
   const position = (v) => typeof v === 'number' ? Math.round(v) : v.replace(/ }}$/, ' | round | int }}');
 
   for (const b of top) if (b !== when && !b.type.startsWith('procedures_def')) problem(b, 'Dieser Block hängt nirgends dran und wird ignoriert.', 'warning');
-  if (!when) return {config: null, problems: [{id: null, level: 'error', text: 'Der Startblock fehlt.'}], paths: new Map(), vars: {}};
+  if (!when) return {config: null, problems: [{id: null, level: 'error', text: 'Der Startblock fehlt.'}], paths: new Map(), vars: {}, checks};
 
-  const only = when.getInputTargetBlock('COND');
+  const only = (script ? null : when.getInputTargetBlock('COND'));
   // Mehrere mit "und" verbundene Bedingungen stehen in HA einfach untereinander
   const split = (c) => c.condition === 'and' && !c.alias && c.conditions ? c.conditions.flatMap(split) : [c];
   const mode = f(when, 'MODE');
@@ -461,19 +480,19 @@ export function generate(workspace, alias) {
     delete extra.max;
     delete extra.max_exceeded;
   }
-  const config = {
+  let config = {
     alias,
     description: 'Mit Steckwerk erstellt',
     ...extra,
     mode,
-    triggers: chain(when.getInputTargetBlock('TRIGGERS'), true),
+    triggers: script ? [] : chain(when.getInputTargetBlock('TRIGGERS'), true),
     conditions: only?.isEnabled() ? split(one(only)) : [],
     actions: chain(when.getInputTargetBlock('DO')),
   };
   for (const t of config.triggers) if (triggerIds.has(ids.get(t))) t.id = triggerIds.get(ids.get(t));
-  if (!config.triggers.length) problem(when, 'Es fehlt ein Auslöser.');
+  if (script) { /* braucht keinen */ } else if (!config.triggers.length) problem(when, 'Es fehlt ein Auslöser.');
   else if (config.triggers.every((t) => t.enabled === false)) problem(when, 'Alle Auslöser sind deaktiviert.', 'warning');
-  if (!config.actions.length) problem(when, 'Unter „dann“ fehlt noch eine Aktion.');
+  if (!config.actions.length) problem(when, script ? 'Im Skript fehlt noch ein Schritt.' : 'Unter „dann“ fehlt noch eine Aktion.');
   if (vars.size) {
     // Startwert für alle, sonst scheitert das Lesen vor dem ersten Setzen
     const fresh = [...vars].filter(([id]) => !names[id]).map(([, v]) => [v, 0]);
@@ -483,11 +502,17 @@ export function generate(workspace, alias) {
     for (const d of top) if (d.type === 'procedures_defnoreturn') d.getVarModels().forEach((m) => written.add(m.getId()));
     for (const b of all) if (b.type === 'variables_get' && !written.has(f(b, 'VAR'))) problem(b, 'Diese Variable wird nirgends gesetzt und ist immer 0.', 'warning');
   }
-  return {config, problems, paths: tracePaths(config, ids), vars: Object.fromEntries([...vars].map(([id, v]) => [v, workspace.getVariableMap().getVariableById(id).getName()]))};
+  const paths = tracePaths(config, ids, script ? 'sequence' : 'action');
+  if (script) {
+    const {triggers, conditions, actions, ...rest} = config;
+    const declared = {...Object.fromEntries([...fields].map((k) => [k, {name: k}])), ...rest.fields};
+    config = {...rest, ...(Object.keys(declared).length && {fields: declared}), sequence: actions};
+  }
+  return {config, problems, checks, paths, vars: Object.fromEntries([...vars].map(([id, v]) => [v, workspace.getVariableMap().getVariableById(id).getName()]))};
 }
 
 /** Ordnet die Pfade, unter denen Home Assistant Abläufe aufzeichnet, den Blöcken zu. */
-function tracePaths(config, ids) {
+function tracePaths(config, ids, root) {
   const paths = new Map();
   const add = (path, node) => ids.has(node) && paths.set(path, ids.get(node));
   // YAML-Blöcke dürfen Kurzformen enthalten, dort steht nicht immer eine Liste
@@ -513,7 +538,7 @@ function tracePaths(config, ids) {
   });
   config.triggers.forEach((t, i) => add(`trigger/${i}`, t));
   conditions(config.conditions, 'condition');
-  actions(config.actions, 'action');
+  actions(config.actions, root);
   return paths;
 }
 

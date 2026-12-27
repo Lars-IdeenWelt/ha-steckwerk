@@ -8,6 +8,7 @@
 import * as Blockly from 'blockly/core';
 import yaml from 'js-yaml';
 import {DAYS} from './blocks.js';
+import {scriptEntity} from './fields.js';
 import {generate} from './generator.js';
 
 export const canon = (v) => JSON.stringify(v, (_, x) => x && typeof x === 'object' && !Array.isArray(x) ?
@@ -192,7 +193,7 @@ function action(raw) {
 }
 const actions = (l) => list(l).flatMap(action);
 
-const PARTS = ['id', 'alias', 'mode', 'trigger', 'triggers', 'condition', 'conditions', 'action', 'actions'];
+const PARTS = ['id', 'alias', 'mode', 'trigger', 'triggers', 'condition', 'conditions', 'action', 'actions', 'sequence'];
 export function normalize(config) {
   const c = strings(config);
   const rest = without(c, ...PARTS);
@@ -203,7 +204,7 @@ export function normalize(config) {
     mode: c.mode || 'single',
     triggers: list(c.triggers ?? c.trigger).flatMap(trigger),
     conditions: conditions(c.conditions ?? c.condition),
-    actions: actions(c.actions ?? c.action),
+    actions: actions(c.actions ?? c.action ?? c.sequence),
   };
 }
 
@@ -225,9 +226,9 @@ export function importAutomation(config) {
   const triggerIds = {}; // Block-ID -> Kennung im YAML
   let triggers = null;
 
-  const root = (fields, inputs) => ({
+  const root = (fields, inputs, type = 'ha_when') => ({
     variables: [...vars].map(([name, id]) => ({name, id})),
-    blocks: {languageVersion: 0, blocks: [block('ha_when', fields, inputs, {
+    blocks: {languageVersion: 0, blocks: [block(type, fields, inputs, {
       id: 'root', x: 30, y: 30, deletable: false,
       data: JSON.stringify({
         extra: {...without(config, ...PARTS), description: config.description || ''},
@@ -343,6 +344,8 @@ export function importAutomation(config) {
     const [key] = Object.keys(data);
     const valueBlock = (type, k, fields = {ENTITY}, input = 'VALUE') => () => key === k && block(type, fields, {[input]: value(data[k])});
     return [
+      () => domain === 'script' && !a.target && !['turn_on', 'turn_off', 'toggle', 'reload'].includes(service) && block('ha_a_script', {ENTITY: scriptEntity(service), WAIT: 'wait', DATA: flow(a.data)}),
+      () => a.action === 'script.turn_on' && data.variables && block('ha_a_script', {ENTITY, WAIT: 'go', DATA: flow(data.variables)}),
       () => a.target?.area_id && !a.target.entity_id && ['turn_on', 'turn_off', 'toggle'].includes(service) && ['light', 'switch', 'fan', 'media_player'].includes(domain) && block('ha_a_area', {KIND: domain, ENTITY, OP: service}),
       () => ['turn_on', 'turn_off', 'toggle'].includes(service) && !['scene', 'script'].includes(domain) && block('ha_a_switch', {ENTITY, OP: service}),
       valueBlock('ha_a_light', 'brightness_pct'),
@@ -399,7 +402,7 @@ export function importAutomation(config) {
     COND: n.conditions.conditions?.length === 0 ? null : conditionBlock(n.conditions),
     DO: actionStack(n.actions),
   };
-  const workspace = root({MODE: n.mode}, inputs);
+  const workspace = 'sequence' in config ? root({MODE: n.mode}, {DO: inputs.DO}, 'ha_script') : root({MODE: n.mode}, inputs);
   const {config: back} = translate(workspace, n.alias);
   return {workspace, yamlBlocks: (JSON.stringify(workspace).match(/"type":"ha_[tca]_yaml"/g) || []).length, exact: canon(normalize(back)) === canon(n)};
 }

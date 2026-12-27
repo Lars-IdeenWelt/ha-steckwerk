@@ -187,3 +187,22 @@ test('Dauer im YAML-Block eines Geräteauslösers bleibt unverändert', () => {
   const r = imp(`{alias: D, triggers: [{trigger: neu.typ, for: {minutes: 5}}], actions: [{delay: 1}]}`, 1);
   assert.deepEqual(r.back.triggers[0].for, {minutes: 5});
 });
+
+test('Skripte', () => {
+  const r = imp(`
+alias: Gute Nacht
+icon: mdi:bed
+fields: {raum: {name: Raum, required: true}}
+sequence:
+  - {action: light.turn_off, target: {area_id: flur}}
+  - {action: script.anderes, data: {prozent: 40}}
+  - {action: script.turn_on, target: {entity_id: script.anderes}, data: {variables: {a: 1}}}
+  - {action: notify.handy, data: {message: '{{ raum }}'}}
+mode: parallel
+max: 3`);
+  assert.equal(r.types[0], 'ha_script');
+  assert.equal(r.back.icon, 'mdi:bed');
+  assert.equal(r.back.max, 3);
+  assert.equal(r.back.sequence.length, 4);
+  assert.equal(r.types.filter((t) => t === 'ha_a_script').length, 2);
+});

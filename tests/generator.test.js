@@ -36,6 +36,8 @@ test('jeder Block der Werkzeugleiste lässt sich übersetzen', () => {
     const isTrigger = c.name === 'Auslöser';
     const a = isTrigger ? wait : !out ? b : out.getCheck()?.includes('Boolean') ?
       block('controls_if', {}, {IF0: b, DO0: wait}) : block('variables_set', X, {VALUE: b});
+    // Angaben gibt es nur in Skripten
+    if (b.type === 'ha_v_field') continue;
     const {config} = run(isTrigger ? b : time, a);
     assert.ok(config.actions.length, b.type);
     assert.ok(!toYaml(config).includes('undefined'), b.type);
@@ -203,4 +205,41 @@ test('Deaktivierte Schritte bleiben erhalten, unfertige fallen weg', () => {
 test('Geräteblock ohne Auswahl meldet, was fehlt', () => {
   assert.ok(run(block('ha_t_device'), wait).problems.some((p) => /kein Gerät/.test(p.text)));
   assert.ok(run(block('ha_t_device', {DEVICE: 'x'}), wait).problems.some((p) => /kein Auslöser/.test(p.text)));
+});
+
+const script = (actions) => {
+  const ws = new Blockly.Workspace();
+  Blockly.serialization.workspaces.load({variables: [{id: 'x', name: 'Zähler'}], blocks: {blocks: [block('ha_script', {MODE: 'queued'}, {DO: actions})]}}, ws);
+  return generate(ws, 'Skript');
+};
+
+test('Skript mit Angaben', () => {
+  const field = block('ha_v_field', {NAME: 'Grösse in %', DEFAULT: '40'});
+  const {config, problems, paths} = script(seq(block('ha_a_light', {ENTITY: 'light.x'}, {VALUE: field}), wait));
+  assert.deepEqual(problems, []);
+  assert.equal(config.sequence[0].data.brightness_pct, '{{ ((groesse_in | default(40)) | float(0)) }}');
+  assert.deepEqual(config.fields, {groesse_in: {name: 'groesse_in'}});
+  assert.ok(!('triggers' in config) && !('actions' in config) && !('conditions' in config));
+  assert.ok(paths.has('sequence/1'));
+  assert.ok(run(time, block('ha_a_light', {ENTITY: 'light.x'}, {VALUE: field})).problems.some((p) => /nur in Skripten/.test(p.text)));
+  assert.ok(script(block('controls_if', {}, {IF0: block('ha_c_trigger'), DO0: wait})).problems.some((p) => /keinen Auslöser/.test(p.text)));
+});
+
+test('Skript starten, mit und ohne Warten', () => {
+  const s = (WAIT, DATA) => run(time, block('ha_a_script', {ENTITY: 'script.gute_nacht', WAIT, DATA})).config.actions[0];
+  assert.deepEqual(s('wait', 'raum: Bad'), {action: 'script.gute_nacht', data: {raum: 'Bad'}});
+  assert.deepEqual(s('go', 'raum: Bad'), {action: 'script.turn_on', target: {entity_id: 'script.gute_nacht'}, data: {variables: {raum: 'Bad'}}});
+});
+
+test('Variable in eine andere Automation einfügen, auch wenn es den Namen dort schon gibt', () => {
+  const from = new Blockly.Workspace();
+  Blockly.serialization.workspaces.load({variables: [{id: 'x', name: 'Zähler'}], blocks: {blocks: [block('math_change', {VAR: {id: 'x'}}, {DELTA: block('math_number', {NUM: 1})})]}}, from);
+  const clip = JSON.parse(JSON.stringify(Blockly.serialization.blocks.save(from.getTopBlocks()[0], {addNextBlocks: false, saveIds: false})));
+  for (const variables of [[], [{id: 'anders', name: 'Zähler'}]]) {
+    const to = new Blockly.Workspace();
+    Blockly.serialization.workspaces.load({variables}, to);
+    const b = Blockly.serialization.blocks.append(clip, to);
+    assert.equal(b.getField('VAR').getText(), 'Zähler');
+    assert.equal(to.getVariableMap().getAllVariables().length, 1);
+  }
 });

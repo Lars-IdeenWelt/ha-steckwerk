@@ -60,6 +60,12 @@ export function defineBlocks() {
     line(b, 'bei erneutem Auslösen', [new FieldDropdown([['neu starten', 'restart'], ['ignorieren', 'single'], ['anstellen', 'queued'], ['parallel laufen', 'parallel']]), 'MODE']);
   });
 
+  def('ha_script', 'device', null, 'Ein Skript läuft, wenn eine Automation, ein Dashboard-Knopf oder ein anderes Skript es startet.', (b) => {
+    line(b, '📜 Skript');
+    b.appendStatementInput('DO').setCheck('Action').appendField('mache');
+    line(b, 'bei erneutem Start', [new FieldDropdown([['ignorieren', 'single'], ['neu starten', 'restart'], ['anstellen', 'queued'], ['parallel laufen', 'parallel']]), 'MODE']);
+  });
+
   trigger('ha_t_state', 'Löst aus, wenn das Gerät diesen Zustand erreicht. Dauer 0 = sofort.', (b) =>
     line(b, '🔔', [entity(), 'ENTITY'], 'wechselt auf', [state(), 'STATE'], 'seit', [pos(0), 'FOR'], [unit(), 'UNIT']));
   trigger('ha_t_from', 'Löst nur bei genau diesem Wechsel aus. Dauer 0 = sofort.', (b) =>
@@ -124,6 +130,10 @@ export function defineBlocks() {
     slot(b, ['💾 setze Helfer', [entity({domains: ['input_number', 'input_text', 'input_select', 'number', 'text', 'select']}), 'ENTITY'], 'auf'], 'VALUE'));
   action('ha_a_run', 'device', 'Aktiviert eine Szene oder startet ein Skript.', (b) =>
     line(b, '🎬 starte Szene/Skript', [entity({domains: ['scene', 'script'], multi: true}), 'ENTITY']));
+  action('ha_a_script', 'device', 'Startet ein Skript. Angaben zum Beispiel: raum: Küche, prozent: 40', (b) => {
+    line(b, '📜 starte Skript', [entity({domains: ['script']}), 'ENTITY'], 'und', [new FieldDropdown([['warte, bis es fertig ist', 'wait'], ['mache gleich weiter', 'go']]), 'WAIT']);
+    line(b, 'mit Angaben (optional)', [new FieldTextInput(''), 'DATA']);
+  });
   action('ha_a_device', 'device', 'Eine Aktion, die das Gerät selbst mitbringt.', device('action', '🔘'));
   action('ha_a_mqtt', 'notify', 'Schickt eine MQTT-Nachricht. „merken“ hebt sie für später verbundene Geräte auf.', (b) =>
     slot(b, ['📨 sende MQTT an', [new FieldTextInput('thema/unterthema'), 'TOPIC'], 'Inhalt'], 'MESSAGE', null, ['merken', [new FieldCheckbox(false), 'RETAIN']]));
@@ -176,6 +186,8 @@ export function defineBlocks() {
     line(b, 'Eigenschaft', [new FieldPick('attribute'), 'ATTR'], 'von', [entity(), 'ENTITY']));
   value('ha_v_time', 'text', 'String', 'Uhrzeit, Datum oder Wochentag von jetzt.', (b) =>
     line(b, 'aktuelle(s)', [new FieldDropdown([['Uhrzeit', 'time'], ['Datum', 'date'], ['Stunde', 'hour'], ['Wochentag', 'day']]), 'WHAT']));
+  value('ha_v_field', 'text', null, 'Eine Angabe, die beim Start des Skripts mitgegeben wurde. Fehlt sie, gilt der Wert dahinter.', (b) =>
+    line(b, 'Angabe', [new FieldTextInput('name', (t) => t.trim().toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss').replace(/[^a-z0-9]+/g, '_').replace(/^[_0-9]+|_+$/g, '') || null), 'NAME'], ', sonst', [new FieldTextInput('0'), 'DEFAULT']));
   value('ha_v_trigger', 'text', null, 'Angaben zum Gerät, das ausgelöst hat. Bei Zeit-Auslösern und beim Testlauf leer.', (b) =>
     line(b, 'Auslöser:', [new FieldDropdown([['neuer Zustand', 'to'], ['alter Zustand', 'from'], ['Name des Geräts', 'name'], ['Inhalt der MQTT-Nachricht', 'payload']]), 'WHAT']));
 }
@@ -198,16 +210,23 @@ export const toolbox = {
     cat('Auslöser', 'trigger', 'ha_t_state', 'ha_t_from', 'ha_t_change', 'ha_t_numeric', 'ha_t_device', 'ha_t_zone', 'ha_t_template', 'ha_t_time', 'ha_t_time_helper', 'ha_t_interval', 'ha_t_sun', 'ha_t_tag', 'ha_t_mqtt', 'ha_t_event', 'ha_t_start', 'ha_t_yaml'),
     cat('Logik', 'logic', 'controls_if', {type: 'controls_if', extraState: {hasElse: true}}, 'logic_operation', 'logic_negate', b('logic_compare', {A: n(1), B: n(1)}), 'logic_boolean'),
     cat('Bedingungen', 'condition', 'ha_c_state', 'ha_c_numeric', 'ha_c_sun', 'ha_c_time', 'ha_c_weekday', 'ha_c_zone', 'ha_c_device', 'ha_c_trigger', 'ha_c_yaml'),
-    cat('Geräte steuern', 'device', 'ha_a_switch', 'ha_a_area', b('ha_a_light', {VALUE: n(60)}), 'ha_a_cover', b('ha_a_position', {VALUE: n(50)}), b('ha_a_climate', {VALUE: n(21)}), b('ha_a_set', {VALUE: n(0)}), 'ha_a_run', 'ha_a_device', 'ha_a_action', 'ha_a_yaml'),
+    cat('Geräte steuern', 'device', 'ha_a_switch', 'ha_a_area', b('ha_a_light', {VALUE: n(60)}), 'ha_a_cover', b('ha_a_position', {VALUE: n(50)}), b('ha_a_climate', {VALUE: n(21)}), b('ha_a_set', {VALUE: n(0)}), 'ha_a_run', 'ha_a_script', 'ha_a_device', 'ha_a_action', 'ha_a_yaml'),
     cat('Warten & Ablauf', 'wait', b('ha_a_wait', {VALUE: n(3)}), 'ha_a_wait_until', 'ha_a_wait_trigger', 'ha_a_parallel', 'ha_a_stop'),
     cat('Schleifen', 'loop', b('controls_repeat_ext', {TIMES: n(3)}), 'controls_whileUntil', 'ha_a_until', b('controls_for', {FROM: n(1), TO: n(10), BY: n(1)})),
     cat('Nachrichten', 'notify', b('ha_a_notify', {MESSAGE: t('Hallo!')}), b('ha_a_mqtt', {MESSAGE: t('ON')})),
     cat('Werte & Rechnen', 'math', 'math_number', 'ha_v_number', b('math_arithmetic', {A: n(1), B: n(1)}), b('ha_v_round', {VALUE: n(3.14)}), b('ha_v_minmax', {A: n(1), B: n(2)}), b('math_random_int', {FROM: n(1), TO: n(100)})),
-    cat('Text', 'text', 'text', 'text_join', 'ha_v_state', 'ha_v_attr', 'ha_v_time', 'ha_v_trigger', 'ha_v_template'),
+    cat('Text', 'text', 'text', 'text_join', 'ha_v_state', 'ha_v_attr', 'ha_v_time', 'ha_v_trigger', 'ha_v_field', 'ha_v_template'),
     {kind: 'category', name: 'Variablen', categorystyle: 'variable_category', custom: VARIABLES},
     {kind: 'category', name: 'Funktionen', categorystyle: 'procedure_category', custom: FUNCTIONS},
   ],
 };
+
+/** In Skripten gibt es keinen Auslöser, in Automationen keine Angaben. */
+const ONLY = {script: ['ha_v_field'], automation: ['ha_c_trigger', 'ha_v_trigger']};
+export const toolboxFor = (script) => ({
+  ...toolbox,
+  contents: toolbox.contents.map((c) => c.contents ? {...c, contents: c.contents.filter((i) => !ONLY[script ? 'automation' : 'script'].includes(i.type))} : c),
+});
 
 /** Felder aus Version 0.1, die jetzt Anschlüsse sind. */
 const MOVED = {
@@ -234,8 +253,9 @@ export function migrate(workspace) {
   return ws;
 }
 
-export const emptyWorkspace = () => ({
-  blocks: {languageVersion: 0, blocks: [{type: 'ha_when', x: 30, y: 30, deletable: false}]},
+export const isScriptWorkspace = (ws) => !!ws.blocks?.blocks?.some((b) => b.type === 'ha_script');
+export const emptyWorkspace = (type = 'ha_when') => ({
+  blocks: {languageVersion: 0, blocks: [{type, x: 30, y: 30, deletable: false}]},
 });
 
 const COLOURS = {trigger: '#b86e00', condition: '#00796b', device: '#1976d2', wait: '#6d4cc2', notify: '#c2185b', logic: '#4f6d9c', loop: '#4a7a24', math: '#4757b2', text: '#00737d', variable: '#a0425f', procedure: '#7b3f98'};

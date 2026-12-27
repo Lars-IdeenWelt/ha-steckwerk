@@ -86,7 +86,7 @@ export const menu = (title, items) => new Promise((resolve) => {
 const MAX = 100;
 
 /** Mit multi lassen sich über die Kästchen mehrere Einträge wählen; Ergebnis mit Komma getrennt. */
-export const pick = ({title, items, custom, value, multi}) => new Promise((resolve) => {
+export const pick = ({title, items, custom, value, multi, all = 'Alle Bereiche'}) => new Promise((resolve) => {
   let group = null;
   const chosen = new Set(multi && value.includes(',') ? value.split(',') : []);
   items.sort((a, b) => !!b.first - !!a.first || a.label.localeCompare(b.label, 'de'));
@@ -123,7 +123,7 @@ export const pick = ({title, items, custom, value, multi}) => new Promise((resol
     footer.hidden = !chosen.size;
     apply.textContent = `${chosen.size} übernehmen`;
     chips.replaceChildren(...(groups.length ? [null, ...groups] : []).map((g) => el('button', {
-      textContent: g || 'Alle Bereiche', className: g === group ? 'on' : '',
+      textContent: g || all, className: g === group ? 'on' : '',
       onclick: () => {
         group = g;
         render();

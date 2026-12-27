@@ -3,7 +3,13 @@ import yaml from 'js-yaml';
 import {confirmDialog, pick, textDialog} from './dialogs.js';
 
 /** Gemeinsamer Zugriff auf das aktuelle hass-Objekt. */
-export const ctx = {hass: null, registry: new Map()}; // registry: interne Kennung -> Entität
+export const ctx = {
+  hass: null,
+  registry: new Map(), // interne Kennung -> Entität
+  scripts: new Map(), // Kennung eines Skripts -> Entität; beides ist meist, aber nicht immer gleich
+};
+export const scriptEntity = (id) => ctx.scripts.get(id) || `script.${id}`;
+export const scriptId = (entity) => [...ctx.scripts].find(([, e]) => e === entity)?.[0] || entity.replace(/^script\./, '');
 
 const ON_OFF = ['on', 'off'];
 const STATES = {
