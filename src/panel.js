@@ -1,12 +1,13 @@
 import * as Blockly from 'blockly/core';
 import * as libraryBlocks from 'blockly/blocks';
 import * as De from 'blockly/msg/de';
-import {mdiArrowLeft, mdiCodeBraces, mdiDelete, mdiMenu, mdiPlay, mdiToggleSwitch, mdiToggleSwitchOffOutline} from '@mdi/js';
+import {mdiArrowLeft, mdiClose, mdiCodeBraces, mdiContentSave, mdiDelete, mdiMenu, mdiPlay, mdiRedo, mdiToggleSwitch, mdiToggleSwitchOffOutline, mdiUndo} from '@mdi/js';
 import css from './style.css';
-import {defineBlocks, emptyWorkspace, makeTheme, migrate, toolbox, VARIABLES} from './blocks.js';
-import {confirmDialog, el, promptDialog} from './dialogs.js';
-import {ctx} from './fields.js';
+import {defineBlocks, emptyWorkspace, FUNCTIONS, makeTheme, migrate, toolbox, VARIABLES} from './blocks.js';
+import {confirmDialog, el, pick, promptDialog} from './dialogs.js';
+import {ctx, FieldPick} from './fields.js';
 import {generate, toYaml} from './generator.js';
+import {canon, importAutomation} from './importer.js';
 
 void libraryBlocks; // Import meldet die Standardblöcke (falls, und/oder, nicht) an
 const {default: _ignored, ...messages} = De;
@@ -33,9 +34,7 @@ const icon = (path, label, onclick) => {
   b.append(svg);
   return b;
 };
-/** Vergleich unabhängig von der Schlüsselreihenfolge. */
-const canon = (v) => JSON.stringify(v, (_, x) => x && typeof x === 'object' && !Array.isArray(x) ?
-  Object.fromEntries(Object.entries(x).sort(([a], [b]) => a < b ? -1 : 1)) : x);
+const configUrl = (id) => `config/automation/config/${encodeURIComponent(id)}`;
 const errorText = (e) => e?.body?.message || e?.message || e?.error || String(e);
 
 const RESULT = {
@@ -48,7 +47,7 @@ const label = (block) => {
   return text.length > 60 ? `${text.slice(0, 60)}…` : text;
 };
 /** Nur das, was den Ablauf bestimmt. */
-const core = (c) => canon({triggers: c.triggers, actions: c.actions, mode: c.mode});
+const core = (c) => canon({triggers: c.triggers, conditions: c.conditions || [], actions: c.actions, mode: c.mode || 'single'});
 
 class SteckwerkPanel extends HTMLElement {
   #hass;
@@ -66,7 +65,12 @@ class SteckwerkPanel extends HTMLElement {
   #timer = 0;
 
   set hass(hass) {
+    const translated = this.#hass && this.#hass.formatEntityState !== hass.formatEntityState;
     this.#hass = ctx.hass = hass;
+    // Übersetzungen können nach dem Öffnen eintreffen, dann die Beschriftungen erneuern
+    if (translated && this.#ws && !this.#ws.isDragging()) {
+      for (const b of this.#ws.getAllBlocks(false)) for (const i of b.inputList) for (const f of i.fieldRow) if (f instanceof FieldPick) f.forceRerender();
+    }
     this.#applyTheme();
     if (this.#ready) this.#onStates();
     else if (this.isConnected) this.#start();
@@ -168,7 +172,8 @@ class SteckwerkPanel extends HTMLElement {
       el('div', {className: 'be-head'},
         this.#narrow ? icon(mdiMenu, 'Menü', () => this.dispatchEvent(new Event('hass-toggle-menu', {bubbles: true, composed: true}))) : null,
         el('h1', {textContent: 'Steckwerk'}),
-        el('button', {className: 'be-btn primary', textContent: 'Neue Automation', onclick: () => this.#new()})),
+        el('button', {className: 'be-btn', textContent: 'Vorhandene öffnen', onclick: () => this.#import()}),
+        el('button', {className: 'be-btn primary', textContent: this.#narrow ? 'Neu' : 'Neue Automation', onclick: () => this.#new()})),
       el('div', {className: 'be-projects'}, ...(rows.length ? rows :
         [el('div', {className: 'be-empty', textContent: 'Noch keine Automation. Lege oben rechts die erste an.'})])));
   }
@@ -184,7 +189,7 @@ class SteckwerkPanel extends HTMLElement {
   async #delete(p) {
     if (!await confirmDialog(`„${p.name}“ löschen?`, 'Die Blöcke und die zugehörige Automation in Home Assistant werden endgültig gelöscht.', 'Löschen')) return;
     try {
-      if (this.#entity(p.id)) await this.#hass.callApi('DELETE', `config/automation/config/${p.id}`);
+      if (this.#entity(p.id)) await this.#hass.callApi('DELETE', configUrl(p.id));
       await this.#ws_('delete', {project_id: p.id});
       localStorage.removeItem(DRAFT + p.id);
     } catch (e) {
@@ -197,6 +202,47 @@ class SteckwerkPanel extends HTMLElement {
 
   #new() {
     this.#edit({id: String(Date.now()), name: 'Neue Automation', workspace: emptyWorkspace(), config: null});
+  }
+
+  /** Eine Automation öffnen, die nicht mit Steckwerk erstellt wurde. */
+  async #import() {
+    const own = new Set(this.#projects.map((p) => p.id));
+    const items = Object.values(this.#hass.states)
+      .filter((s) => s.entity_id.startsWith('automation.') && s.attributes.id && !own.has(String(s.attributes.id)))
+      .map((s) => ({value: String(s.attributes.id), label: s.attributes.friendly_name || s.entity_id, sub: s.entity_id}));
+    if (!items.length) return this.#toast('Es gibt keine weiteren Automationen, die sich öffnen lassen.');
+    const id = await pick({title: 'Automation als Blöcke öffnen', items, value: ''});
+    if (id === null) return;
+    try {
+      const config = await this.#read(configUrl(id));
+      if (!config) return this.#toast('Diese Automation steht nicht in der automations.yaml und lässt sich hier nicht bearbeiten.', true);
+      if (config.use_blueprint) return this.#toast('Diese Automation beruht auf einer Blaupause. Wandle sie in Home Assistant zuerst über „Kontrolle übernehmen“ um.', true);
+      const {workspace, yamlBlocks, exact} = importAutomation(config);
+      if (!exact) return this.#toast('Diese Automation lässt sich nicht ohne Verluste in Blöcke umwandeln. Es wurde nichts geändert.', true);
+      this.#edit({id, name: config.alias || id, workspace, config});
+      this.#toast(`Geöffnet. In Home Assistant ändert sich erst beim Speichern etwas.${yamlBlocks ? ` ${yamlBlocks === 1 ? 'Ein Teil bleibt' : `${yamlBlocks} Teile bleiben`} als YAML-Block.` : ''}`);
+    } catch (e) {
+      this.#toast(`Öffnen fehlgeschlagen: ${errorText(e)}`, true);
+    }
+  }
+
+  /** Neue Fassung anbieten, wenn die Automation im HA-Editor geändert wurde. */
+  async #refresh(p) {
+    let current;
+    try {
+      current = await this.#read(configUrl(p.id));
+    } catch {
+      return false; // Beim Speichern wird noch einmal verglichen
+    }
+    if (!current || current.use_blueprint || canon(current) === canon(p.config)) return false;
+    if (!await confirmDialog('In Home Assistant geändert', 'Die Automation wurde außerhalb von Steckwerk bearbeitet. Soll die neue Fassung als Blöcke geladen werden? Funktionen und lose Blöcke gehen dabei verloren.', 'Neue Fassung laden', 'Alte Blöcke behalten')) return false;
+    const {workspace, exact} = importAutomation(current);
+    if (!exact) {
+      this.#toast('Die neue Fassung lässt sich nicht ohne Verluste in Blöcke umwandeln. Es werden die alten Blöcke gezeigt.', true);
+      return false;
+    }
+    Object.assign(p, {workspace, config: current, name: current.alias || p.name});
+    return true;
   }
 
   async #open(id) {
@@ -218,41 +264,55 @@ class SteckwerkPanel extends HTMLElement {
         draft = null;
       }
     }
-    this.#edit(p, !!draft);
+    const refreshed = !draft && p.config && await this.#refresh(p);
+    this.#edit(p, !!draft || refreshed);
   }
 
   #edit(p, dirty = false) {
     this.#project = p;
     this.#dirty = dirty;
     const host = el('div', {className: 'be-ws'});
-    const side = el('div', {className: 'be-side', hidden: this.#narrow || window.innerWidth <= 800});
+    const small = this.#narrow || window.innerWidth <= 800;
+    this.classList.toggle('be-small', small);
+    const side = el('div', {className: 'be-side', hidden: small});
     const name = el('input', {className: 'be-name', value: p.name, 'aria-label': 'Name der Automation', maxLength: 200, oninput: () => {
       p.name = name.value;
       this.#changed();
     }});
+    const save = icon(mdiContentSave, 'Speichern', () => this.#save());
+    save.classList.add('be-save');
     this.replaceChildren(
       el('div', {className: 'be-head'},
         icon(mdiArrowLeft, 'Zurück', () => this.#back()),
         name,
         el('span', {className: 'be-status'}),
+        icon(mdiUndo, 'Rückgängig', () => this.#ws.undo(false)),
+        small ? null : icon(mdiRedo, 'Wiederholen', () => this.#ws.undo(true)),
         icon(mdiPlay, 'Testlauf: „dann“ sofort ausführen', () => this.#test()),
         icon(mdiCodeBraces, 'YAML, Probleme und Ablauf ein-/ausblenden', () => {
           side.hidden = !side.hidden;
           Blockly.svgResize(this.#ws);
         }),
-        el('button', {className: 'be-btn primary be-save', textContent: 'Speichern', onclick: () => this.#save()})),
+        small ? save : el('button', {className: 'be-btn primary be-save', textContent: 'Speichern', onclick: () => this.#save()})),
       el('div', {className: 'be-body'}, host, side));
 
     this.#ws = Blockly.inject(host, {
       toolbox, theme: makeTheme(this.#dark), renderer: 'thrasos', media: MEDIA, trashcan: true, sounds: false,
       grid: {spacing: 24, length: 2, colour: '#8884'},
-      zoom: {controls: true, wheel: true, startScale: 1, minScale: 0.4, maxScale: 2},
+      // Am Handy: Leiste unten, Zoomen mit zwei Fingern
+      horizontalLayout: small, toolboxPosition: small ? 'end' : 'start',
+      zoom: {controls: !small, wheel: true, pinch: true, startScale: small ? 0.75 : 1, minScale: 0.4, maxScale: 2},
       move: {scrollbars: true, drag: true, wheel: false},
     });
     this.#ws.registerToolboxCategoryCallback(VARIABLES, (ws) => [
       {kind: 'label', text: 'Variablen gelten nur für einen Durchlauf.'},
       {kind: 'label', text: 'Dauerhaft speichern: „setze Helfer“ unter Geräte steuern.'},
       ...Blockly.Variables.flyoutCategory(ws),
+    ]);
+    this.#ws.registerToolboxCategoryCallback(FUNCTIONS, (ws) => [
+      {kind: 'label', text: 'Schritte einmal zusammenstecken und mehrfach benutzen.'},
+      // Rückgabewerte gibt es nicht: In HA-Vorlagen lassen sich keine Schritte ausführen
+      ...Blockly.Procedures.flyoutCategory(ws).filter((i) => i.kind !== 'block' || ['procedures_defnoreturn', 'procedures_callnoreturn'].includes(i.type)),
     ]);
     try {
       Blockly.serialization.workspaces.load(migrate(p.workspace), this.#ws);
@@ -301,9 +361,12 @@ class SteckwerkPanel extends HTMLElement {
       this.#renderSide();
       if (id === 'trace') this.#loadTrace();
     }});
-    const shown = config && Object.fromEntries(Object.entries(config).filter(([k]) => k !== 'conditions'));
+    const shown = config && Object.fromEntries(Object.entries(config).filter(([k, v]) => k !== 'conditions' || v.length));
     this.querySelector('.be-side').replaceChildren(
-      el('div', {className: 'be-tabs'}, tab('yaml', 'YAML'), tab('problems', `Probleme (${problems.length})`), tab('trace', 'Ablauf')),
+      el('div', {className: 'be-tabs'}, tab('yaml', 'YAML'), tab('problems', `Probleme (${problems.length})`), tab('trace', 'Ablauf'),
+        this.classList.contains('be-small') ? icon(mdiClose, 'Schließen', () => {
+          this.querySelector('.be-side').hidden = true;
+        }) : null),
       this.#tab === 'trace' ? this.#traceView(generated) : this.#tab === 'yaml' ? el('pre', {textContent: shown ? toYaml(shown) : ''}) :
         el('div', {className: 'be-problems'}, ...(problems.length ? problems.map((p) => el('button', {
           textContent: `${p.level === 'error' ? '⛔' : '⚠️'} ${p.text}`,
@@ -409,7 +472,7 @@ class SteckwerkPanel extends HTMLElement {
       const errors = problems.filter((x) => x.level === 'error').length;
       let saved = p.config;
       if (!errors) {
-        const url = `config/automation/config/${p.id}`;
+        const url = configUrl(p.id);
         const current = await this.#read(url);
         if (current && p.config && canon(current) !== canon(p.config) &&
           !await confirmDialog('Automation wurde woanders geändert', 'Sie wurde außerhalb von Steckwerk bearbeitet. Beim Speichern gehen diese Änderungen verloren.', 'Überschreiben')) return false;

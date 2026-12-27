@@ -1,5 +1,6 @@
 import * as Blockly from 'blockly/core';
-import {pick} from './dialogs.js';
+import yaml from 'js-yaml';
+import {pick, textDialog} from './dialogs.js';
 
 /** Gemeinsamer Zugriff auf das aktuelle hass-Objekt. */
 export const ctx = {hass: null};
@@ -49,7 +50,10 @@ const KINDS = {
   entity: {
     title: 'Gerät oder Entität auswählen',
     empty: 'Gerät wählen',
-    label: nameOf,
+    label: (v) => {
+      const ids = v.split(',');
+      return ids.length > 2 ? `${nameOf(ids[0])} +${ids.length - 1} weitere` : ids.map(nameOf).join(' + ');
+    },
     items: ({domains, numeric}) => Object.values(ctx.hass.states)
       .filter((s) => !domains || domains.includes(domainOf(s.entity_id)))
       .filter((s) => !numeric || isNumeric(s) || s.attributes.unit_of_measurement)
@@ -120,11 +124,51 @@ export class FieldPick extends Blockly.Field {
       items: this.kind.items(this.opts, this),
       custom: this.kind.custom,
       value: this.getValue(),
+      multi: this.opts.multi,
     });
     const block = this.getSourceBlock();
     if (value === null || !block || block.isDisposed()) return;
     this.setValue(value);
     // Zustandstexte hängen vom Gerät ab ("offen" statt "an")
     for (const input of block.inputList) for (const f of input.fieldRow) if (f !== this && f instanceof FieldPick) f.forceRerender();
+  }
+}
+
+/** YAML lesen, ohne dass aus Texten wie 2026-01-01 ein Datum wird. */
+export const parseYaml = (text) => yaml.load(text, {schema: yaml.CORE_SCHEMA});
+
+/** Feld für einen beliebigen Schritt als YAML; zeigt nur eine Kurzfassung. */
+export class FieldYaml extends Blockly.Field {
+  SERIALIZABLE = true;
+
+  constructor() {
+    super(Blockly.Field.SKIP_SETUP);
+    this.setValue('');
+  }
+
+  doClassValidation_(v) {
+    return typeof v === 'string' ? v : null;
+  }
+
+  getText_() {
+    let o;
+    try {
+      o = parseYaml(this.getValue());
+    } catch { /* wird beim Übersetzen gemeldet */ }
+    if (!o || typeof o !== 'object') return 'bearbeiten ▾';
+    const kind = o.trigger || o.platform || o.action || o.service || o.condition || Object.keys(o).find((k) => k !== 'alias') || '';
+    return `${[o.alias, typeof kind === 'string' ? kind : 'Schritt'].filter(Boolean).join(': ').slice(0, 45)} ▾`;
+  }
+
+  async showEditor_() {
+    const text = await textDialog('YAML bearbeiten', 'Ein einzelner Schritt, so wie ihn Home Assistant im YAML-Editor zeigt.', this.getValue(), (t) => {
+      try {
+        const o = parseYaml(t);
+        return o && typeof o === 'object' && !Array.isArray(o) ? '' : 'Hier wird genau ein Schritt erwartet, ohne Strich am Anfang.';
+      } catch (e) {
+        return `Nicht lesbar: ${e.reason || e.message}`;
+      }
+    });
+    if (text !== null && !this.getSourceBlock()?.isDisposed()) this.setValue(text);
   }
 }

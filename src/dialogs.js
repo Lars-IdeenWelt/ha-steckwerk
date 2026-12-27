@@ -54,10 +54,31 @@ export const promptDialog = (title, value, yes = 'OK') => new Promise((resolve) 
   input.select();
 });
 
+/** Mehrzeiliger Text. check liefert eine Fehlermeldung oder nichts. */
+export const textDialog = (title, hint, value, check) => new Promise((resolve) => {
+  const error = el('p', {className: 'be-error', role: 'alert'});
+  const area = el('textarea', {value, rows: 12, spellcheck: false, 'aria-label': title});
+  const dlg = open([
+    el('h2', {textContent: title}),
+    el('p', {textContent: hint}),
+    area,
+    error,
+    el('div', {className: 'be-buttons'},
+      el('button', {textContent: 'Abbrechen', onclick: () => dlg.close()}),
+      el('button', {textContent: 'Übernehmen', className: 'primary', onclick: () => {
+        error.textContent = check(area.value) || '';
+        if (!error.textContent) dlg.finish(area.value);
+      }})),
+  ], resolve);
+  area.focus();
+});
+
 const MAX = 100;
 
-export const pick = ({title, items, custom, value}) => new Promise((resolve) => {
+/** Mit multi lassen sich über die Kästchen mehrere Einträge wählen; Ergebnis mit Komma getrennt. */
+export const pick = ({title, items, custom, value, multi}) => new Promise((resolve) => {
   let group = null;
+  const chosen = new Set(multi && value.includes(',') ? value.split(',') : []);
   items.sort((a, b) => a.label.localeCompare(b.label, 'de'));
   const groups = [...new Set(items.map((i) => i.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'de'));
   const list = el('div', {className: 'be-list'});
@@ -65,11 +86,18 @@ export const pick = ({title, items, custom, value}) => new Promise((resolve) => 
   const search = el('input', {type: 'search', placeholder: 'Suchen …', autocomplete: 'off', oninput: () => render(), onkeydown: (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      list.querySelector('button')?.click();
+      list.querySelector('.be-row')?.click();
     }
   }});
 
-  const row = (i) => el('button', {className: i.value === value ? 'be-row on' : 'be-row', onclick: () => dlg.finish(i.value)},
+  const toggle = (v) => {
+    if (!chosen.delete(v)) chosen.add(v);
+    render();
+  };
+  const row = (i) => multi ? el('div', {className: 'be-multi'},
+    el('button', {className: 'be-check', textContent: chosen.has(i.value) ? '☑' : '☐', role: 'checkbox', 'aria-checked': String(chosen.has(i.value)), 'aria-label': `${i.label} dazunehmen`, onclick: () => toggle(i.value)}),
+    main(i, () => chosen.size ? toggle(i.value) : dlg.finish(i.value))) : main(i, () => dlg.finish(i.value));
+  const main = (i, onclick) => el('button', {className: i.value === value ? 'be-row on' : 'be-row', onclick},
     el('span', {className: 'be-main'}, el('span', {textContent: i.label}), i.sub ? el('small', {textContent: i.sub}) : null),
     i.right ? el('span', {className: 'be-right', textContent: i.right}) : null);
 
@@ -82,6 +110,8 @@ export const pick = ({title, items, custom, value}) => new Promise((resolve) => 
     if (custom && own && !items.some((i) => i.value === own)) list.append(row({value: own, label: `Eigener Wert: ${own}`}));
     if (!list.children.length) list.append(el('p', {textContent: 'Nichts gefunden.'}));
     if (hits.length > MAX) list.append(el('p', {textContent: `${hits.length - MAX} weitere – bitte Suche eingrenzen.`}));
+    footer.hidden = !chosen.size;
+    apply.textContent = `${chosen.size} übernehmen`;
     chips.replaceChildren(...(groups.length ? [null, ...groups] : []).map((g) => el('button', {
       textContent: g || 'Alle Bereiche', className: g === group ? 'on' : '',
       onclick: () => {
@@ -91,7 +121,9 @@ export const pick = ({title, items, custom, value}) => new Promise((resolve) => 
     })));
   }
 
-  const dlg = open([el('h2', {textContent: title}), search, chips, list], resolve);
+  const apply = el('button', {className: 'primary', onclick: () => dlg.finish([...chosen].join(','))});
+  const footer = el('div', {className: 'be-buttons'}, apply);
+  const dlg = open([el('h2', {textContent: title}), search, chips, list, footer], resolve);
   render();
   search.focus();
 });

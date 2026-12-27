@@ -123,3 +123,25 @@ test('Auslöser unter „dann“ und Werte außerhalb des Bereichs sind Fehler',
   const bright = run(time, block('ha_a_light', {ENTITY: 'light.a'}, {VALUE: n(150)}));
   assert.ok(bright.problems.some((p) => /zwischen 0 und 100/.test(p.text)));
 });
+
+const fn = (name, body, params = [], pos = {}) => block('procedures_defnoreturn', {NAME: name}, {STACK: body}, {extraState: {params}, ...pos});
+const callFn = (name, args = [], params = []) => block('procedures_callnoreturn', {}, Object.fromEntries(args.map((v, i) => [`ARG${i}`, v])), {extraState: {name, params}});
+
+test('Funktion wird an jeder Aufrufstelle eingesetzt, mit Parametern', () => {
+  const def = fn('Blinke', block('ha_a_wait', {UNIT: 'seconds'}, {VALUE: x}), [{name: 'Zähler', id: 'x'}], {y: 500});
+  const {config, problems, paths} = run(time, seq(callFn('Blinke', [n(1)], ['Zähler']), callFn('Blinke', [n(2)], ['Zähler'])), [def]);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(config.actions.slice(1), [1, 2].flatMap((v) => [{variables: {v_zaehler: v}}, {delay: {seconds: '{{ v_zaehler }}'}}]));
+  assert.equal(paths.get('action/2'), paths.get('action/4'));
+  assert.notEqual(paths.get('action/1'), paths.get('action/2'));
+});
+
+test('Funktion, die sich selbst aufruft, ist ein Fehler', () => {
+  const {problems} = run(time, callFn('A'), [fn('A', callFn('B'), [], {y: 300}), fn('B', callFn('A'), [], {y: 600})]);
+  assert.ok(problems.some((p) => p.level === 'error' && /ruft sich selbst/.test(p.text)));
+});
+
+test('Mehrere Geräte und Kommentar als Alias', () => {
+  const a = run(time, block('ha_a_switch', {ENTITY: 'light.a,switch.b', OP: 'turn_off'}, {}, {icons: {comment: {text: 'Alles aus'}}})).config.actions[0];
+  assert.deepEqual(a, {alias: 'Alles aus', action: 'homeassistant.turn_off', target: {entity_id: ['light.a', 'switch.b']}});
+});

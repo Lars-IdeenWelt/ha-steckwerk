@@ -10,6 +10,9 @@ Automationen aus Blöcken für Home Assistant, ähnlich wie Blockly in ioBroker.
 - **Schleifen:** wiederhole, solange/bis, zählen
 - **Werte, Text und Variablen:** Messwerte lesen, rechnen, runden, Texte zusammensetzen
 - **Aktionen:** Licht, Schalter, Rollladen, Heizung, Helfer, Szenen, Skripte, Nachrichten und jede andere HA-Aktion
+- **Vorhandene Automationen öffnen:** auch solche, die im HA-Editor oder als YAML entstanden sind
+- **Funktionen:** Schritte einmal zusammenstecken und mehrfach benutzen, auch mit Parametern
+- **Am Handy bedienbar:** Blockleiste unten, Zoomen mit zwei Fingern
 - **Testlauf (▶) und Ablauf:** zeigt Schritt für Schritt, welche Blöcke gelaufen sind und welche Werte die Variablen hatten
 
 Benötigt Home Assistant 2025.4 oder neuer.
@@ -32,12 +35,14 @@ In der `configuration.yaml` muss `automation: !include automations.yaml` stehen.
 - Ein Testlauf schaltet echte Geräte. Er überspringt nur den Auslöser.
 - Variablen gelten für einen Durchlauf und starten bei 0. Für dauerhafte Werte in Home Assistant einen Helfer (Zahl oder Text) anlegen und mit „setze Helfer“ beschreiben.
 - Mit offenen Fehlern wird nur ein Entwurf gespeichert. Eine schon laufende Version bleibt unverändert.
-- Änderungen im normalen HA-Editor erscheinen nicht in den Blöcken. Vor dem Überschreiben fragt der Editor nach.
-- Vorhandene Automationen lassen sich noch nicht als Blöcke öffnen.
+- Beim Öffnen einer vorhandenen Automation ändert sich in Home Assistant nichts, erst beim Speichern. Schritte ohne passenden Block bleiben unverändert als YAML-Block erhalten. YAML-Kommentare (`#`) gehen beim Speichern verloren, wie auch im HA-Editor.
+- Automationen aus Blaupausen und solche außerhalb der `automations.yaml` lassen sich nicht öffnen.
+- Wurde eine Automation im HA-Editor geändert, bietet Steckwerk beim Öffnen an, die neue Fassung als Blöcke zu laden. Funktionen und lose Blöcke gehen dabei verloren.
+- Funktionen gelten nur innerhalb einer Automation, liefern keinen Wert zurück und dürfen sich nicht selbst aufrufen.
 - Die Blöcke liegen in `/config/.storage/steckwerk` und sind damit in HA-Backups enthalten.
 
 ## Entwicklung
-`npm install`, `npm run build` baut `frontend/panel.js`, `npm test` prüft die YAML-Erzeugung. Neue Blöcke: Aussehen in `src/blocks.js`, Übersetzung in `src/generator.js`.
+`npm install`, `npm run build` baut `frontend/panel.js`, `npm test` prüft YAML-Erzeugung und Import. Neue Blöcke: Aussehen in `src/blocks.js`, Übersetzung in `src/generator.js`, Rückweg in `src/importer.js`.
 
 ## Lizenz
 [MIT](LICENSE). Die mitgelieferten Bibliotheken (Blockly, js-yaml, Material Design Icons) stehen unter ihren [eigenen Lizenzen](custom_components/steckwerk/frontend/THIRD_PARTY_LICENSES.txt).

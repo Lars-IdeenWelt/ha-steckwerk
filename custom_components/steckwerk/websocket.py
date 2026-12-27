@@ -53,7 +53,7 @@ def ws_get(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/save",
-        vol.Required("project_id"): vol.All(str, vol.Match(r"^[A-Za-z0-9_]{1,64}$")),
+        vol.Required("project_id"): vol.All(str, vol.Length(min=1, max=255)),
         vol.Required("name"): vol.All(str, vol.Length(min=1, max=200)),
         vol.Required("workspace"): dict,
         # Zuletzt veröffentlichte Automation; None = bisher nur Entwurf

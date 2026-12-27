@@ -1,6 +1,7 @@
+import * as Blockly from 'blockly/core';
 import yaml from 'js-yaml';
 import {DAYS} from './blocks.js';
-import {ctx, domainOf} from './fields.js';
+import {ctx, domainOf, parseYaml} from './fields.js';
 
 const TURN = ['light', 'switch', 'input_boolean', 'fan', 'humidifier', 'siren', 'remote', 'automation'];
 
@@ -9,15 +10,26 @@ export function generate(workspace, alias) {
   const problems = [];
   const ids = new WeakMap(); // erzeugter Schritt -> Block, für die Ablaufanzeige
   const vars = new Map(); // Blockly-Variable -> Name im YAML
-  const problem = (block, text, level = 'error') => problems.push({id: block.id, text, level});
+  const problem = (block, text, level = 'error') => {
+    // Funktionen werden je Aufruf übersetzt, melden ihre Probleme aber nur einmal
+    if (!problems.some((p) => p.id === block.id && p.text === text)) problems.push({id: block.id, text, level});
+  };
+  const top = workspace.getTopBlocks(true);
+  const when = top.find((b) => b.type === 'ha_when');
+  let meta = {}; // beim Import gemerkt: Angaben ohne Block und die ursprünglichen Variablennamen
+  try {
+    meta = JSON.parse(when?.data || '{}');
+  } catch { /* fremde Daten */ }
+  const names = meta.names || {};
 
   const f = (b, name) => b.getFieldValue(name);
   const num = (b, name) => Number(f(b, name));
   const ent = (b) => {
     const id = f(b, 'ENTITY');
     if (!id) problem(b, 'Es ist noch kein Gerät ausgewählt.');
-    else known(b, id);
-    return id;
+    const ids = id.split(',');
+    ids.filter(Boolean).forEach((i) => known(b, i));
+    return ids.length > 1 ? ids : id;
   };
   const known = (b, id) => {
     if (ctx.hass && !ctx.hass.states[id]) problem(b, `„${id}“ gibt es in Home Assistant nicht (mehr).`, 'warning');
@@ -32,12 +44,13 @@ export function generate(workspace, alias) {
   const call = (action, entity_id, data) => ({action, ...(entity_id && {target: {entity_id}}), ...(data && {data})});
 
   /** Eindeutiger, in Vorlagen erlaubter Name. "v_" verhindert Konflikte mit states, now … */
-  const variable = (b) => {
-    const model = b.getField('VAR').getVariable();
+  const variable = (b) => nameFor(b.getField('VAR').getVariable());
+  const nameFor = (model) => {
+    if (names[model.getId()]) vars.set(model.getId(), names[model.getId()]);
     if (!vars.has(model.getId())) {
       const base = `v_${model.getName().toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')}`;
       let name = base;
-      for (let i = 2; [...vars.values()].includes(name); i++) name = `${base}_${i}`;
+      for (let i = 2; [...vars.values(), ...Object.values(names)].includes(name); i++) name = `${base}_${i}`;
       vars.set(model.getId(), name);
     }
     return vars.get(model.getId());
@@ -59,12 +72,21 @@ export function generate(workspace, alias) {
   const val = (parent, name, {min = -Infinity, max = Infinity, number = true} = {}) => {
     const b = parent.getInputTargetBlock(name);
     if (b?.isEnabled() && b.type === 'text') return f(b, 'TEXT');
+    if (b?.isEnabled() && b.type === 'ha_v_template') return `{{ ${template(b)} }}`;
     if (b?.isEnabled() && b.type === 'math_number') {
       const v = num(b, 'NUM');
       if (v < min || v > max) problem(parent, max === Infinity ? `Der Wert darf nicht kleiner als ${min} sein.` : `Der Wert muss zwischen ${min} und ${max} liegen.`);
       return v;
     }
     return `{{ ${expr(parent, name, number)} }}`;
+  };
+  const template = (b) => {
+    const t = f(b, 'TEXT').trim().replace(/^\{\{\s*|\s*\}\}$/g, '');
+    if (!t || /\{\{|\}\}|\{%/.test(t)) {
+      problem(b, t ? 'Hier ist nur ein einzelner Ausdruck erlaubt, ohne {{ }} und {% %}.' : 'Die Vorlage ist leer.');
+      return '0';
+    }
+    return t;
   };
   const OPS = {ADD: '+', MINUS: '-', MULTIPLY: '*', DIVIDE: '/', POWER: '**', EQ: '==', NEQ: '!=', LT: '<', LTE: '<=', GT: '>', GTE: '>='};
   const trig = (part, attr) => `(trigger.${part}.${attr} if trigger.${part} is defined and trigger.${part} else "")`;
@@ -79,6 +101,7 @@ export function generate(workspace, alias) {
     },
     math_arithmetic: (b) => `(${expr(b, 'A', true)} ${OPS[f(b, 'OP')]} ${expr(b, 'B', true)})`,
     math_random_int: (b) => `(range(${expr(b, 'FROM', true)} | int, ${expr(b, 'TO', true)} | int + 1) | random)`,
+    ha_v_template: (b) => `(${template(b)})`,
     ha_v_number: (b) => `(states(${text(ent(b))}) | float(0))`,
     ha_v_round: (b) => `(${expr(b, 'VALUE', true)} | round(${f(b, 'DIGITS')}))`,
     ha_v_minmax: (b) => `([${expr(b, 'A', true)}, ${expr(b, 'B', true)}] | ${f(b, 'OP')})`,
@@ -133,10 +156,46 @@ export function generate(workspace, alias) {
     return {repeat: {...repeat, sequence}};
   };
 
+  const rawYaml = (b, what) => {
+    try {
+      const o = parseYaml(f(b, 'YAML'));
+      if (o && typeof o === 'object' && !Array.isArray(o)) return o;
+    } catch { /* Meldung unten */ }
+    problem(b, `Der YAML-Block enthält ${what === 'Aktion' ? 'keine gültige' : what === 'Bedingung' ? 'keine gültige' : 'keinen gültigen'} ${what}.`);
+    return {};
+  };
+  const active = []; // gerade eingesetzte Funktionen, gegen Endlosaufrufe
+
   const make = {
+    ha_t_yaml: (b) => rawYaml(b, 'Auslöser'),
+    ha_c_yaml: (b) => rawYaml(b, 'Bedingung'),
+    ha_a_yaml: (b) => rawYaml(b, 'Aktion'),
+    // HA-Automationen kennen keine Funktionen, deshalb wird der Inhalt an jeder Aufrufstelle eingesetzt
+    procedures_callnoreturn: (b) => {
+      const name = b.getProcedureCall();
+      const def = top.find((d) => d.type === 'procedures_defnoreturn' && Blockly.Names.equals(d.getProcedureDef()[0], name));
+      if (!def?.isEnabled()) {
+        problem(b, `Die Funktion „${name}“ gibt es nicht.`);
+        return [];
+      }
+      if (active.includes(def)) {
+        problem(b, `Die Funktion „${name}“ ruft sich selbst auf. Das ist nicht möglich.`);
+        return [];
+      }
+      const args = def.getVarModels().map((m, i) => ({variables: {[nameFor(m)]: val(b, `ARG${i}`, {number: false})}}));
+      active.push(def);
+      const body = chain(def.getInputTargetBlock('STACK'));
+      active.pop();
+      if (!body.length) problem(b, `Die Funktion „${name}“ ist leer.`, 'warning');
+      return [...args, ...body];
+    },
     ha_t_state: (b) => ({trigger: 'state', entity_id: ent(b), to: st(b), ...forDur(b)}),
     // to: null = nur echte Zustandswechsel, keine reinen Attributänderungen
-    ha_t_change: (b) => ({trigger: 'state', entity_id: ent(b), to: null}),
+    ha_t_change: (b) => ({trigger: 'state', entity_id: ent(b), ...(f(b, 'WHAT') === 'state' && {to: null})}),
+    ha_t_from: (b) => {
+      if (!f(b, 'FROM')) problem(b, 'Es ist noch kein Zustand ausgewählt.');
+      return {trigger: 'state', entity_id: ent(b), from: f(b, 'FROM'), to: st(b), ...forDur(b)};
+    },
     ha_t_numeric: (b) => ({trigger: 'numeric_state', entity_id: ent(b), [f(b, 'OP')]: num(b, 'VALUE'), ...forDur(b)}),
     ha_t_time: (b) => ({trigger: 'time', at: `${f(b, 'TIME')}:00`}),
     ha_t_interval: (b) => ({trigger: 'time_pattern', minutes: `/${f(b, 'N')}`}),
@@ -169,10 +228,14 @@ export function generate(workspace, alias) {
     controls_whileUntil: (b) => {
       const c = cond(b, 'BOOL');
       const inner = b.getInputTargetBlock('DO')?.getDescendants(false) || [];
-      if (!inner.some((x) => x.isEnabled() && ['ha_a_wait', 'ha_a_wait_until', 'variables_set', 'math_change'].includes(x.type))) {
+      if (!inner.some((x) => x.isEnabled() && ['ha_a_wait', 'ha_a_wait_until', 'ha_a_yaml', 'procedures_callnoreturn', 'variables_set', 'math_change'].includes(x.type))) {
         problem(b, 'Ohne „warte“ läuft diese Schleife ungebremst. Home Assistant bricht sie nach 10.000 Runden ab.', 'warning');
       }
       return loop(b, {while: [f(b, 'MODE') === 'UNTIL' ? {condition: 'not', conditions: [c]} : c]});
+    },
+    ha_a_until: (b) => {
+      const until = [cond(b, 'BOOL')];
+      return loop(b, {until});
     },
     controls_for: (b) => {
       const v = variable(b);
@@ -206,7 +269,7 @@ export function generate(workspace, alias) {
     },
     ha_a_switch: (b) => {
       const id = ent(b);
-      return call(`${TURN.includes(domainOf(id)) ? domainOf(id) : 'homeassistant'}.${f(b, 'OP')}`, id);
+      return call(`${serviceDomain(id)}.${f(b, 'OP')}`, id);
     },
     ha_a_light: (b) => call('light.turn_on', ent(b), {brightness_pct: val(b, 'VALUE', {min: 0, max: 100})}),
     ha_a_cover: (b) => call(`cover.${f(b, 'OP')}`, ent(b)),
@@ -220,23 +283,26 @@ export function generate(workspace, alias) {
     },
     ha_a_run: (b) => {
       const id = ent(b);
-      return call(`${domainOf(id) || 'script'}.turn_on`, id);
+      const domains = [...new Set([id].flat().map(domainOf))];
+      if (domains.length > 1) problem(b, 'Bitte Szenen und Skripte in getrennte Blöcke aufteilen.');
+      return call(`${domains[0] || 'script'}.turn_on`, id);
     },
     ha_a_action: (b) => {
       const id = f(b, 'ENTITY');
-      if (id) known(b, id);
+      const ids = id.split(',').filter(Boolean);
+      ids.forEach((i) => known(b, i));
       if (!f(b, 'ACTION')) problem(b, 'Es ist noch keine Aktion ausgewählt.');
       let data;
       const text = f(b, 'DATA').trim();
       if (text) {
         try {
-          data = yaml.load(text.startsWith('{') ? text : `{${text}}`);
+          data = parseYaml(text.startsWith('{') ? text : `{${text}}`);
           if (Object.values(data).includes(null)) throw new Error();
         } catch {
           problem(b, 'Die Daten sind nicht lesbar. Schreibweise: name: wert, name2: wert2');
         }
       }
-      return call(f(b, 'ACTION'), id, data);
+      return call(f(b, 'ACTION'), ids.length > 1 ? ids : id, data);
     },
     ha_a_wait: (b) => ({delay: {[f(b, 'UNIT')]: val(b, 'VALUE', {min: 0})}}),
     ha_a_stop: () => ({stop: 'Beendet durch Steckwerk'}),
@@ -254,32 +320,49 @@ export function generate(workspace, alias) {
   };
   const one = (b) => {
     // Vergleiche, Variablen und Ähnliches gibt es als Bedingung nur in Vorlagenform
-    const step = make[b.type] ? make[b.type](b) : {condition: 'template', value_template: `{{ ${asExpr[b.type](b)} }}`};
-    for (const s of [step].flat()) ids.set(s, b.id);
+    let step = make[b.type] ? make[b.type](b) :
+      {condition: 'template', value_template: `{{ ${b.type === 'ha_v_template' ? template(b) : asExpr[b.type](b)} }}`};
+    const alias = b.getCommentText()?.trim();
+    if (alias && !Array.isArray(step)) step = {alias, ...step};
+    for (const s of [step].flat()) if (!ids.has(s)) ids.set(s, b.id);
     return step;
+  };
+  const serviceDomain = (id) => {
+    const [d, ...more] = new Set([id].flat().map(domainOf));
+    return !more.length && TURN.includes(d) ? d : 'homeassistant';
   };
   const position = (v) => typeof v === 'number' ? Math.round(v) : v.replace(/ }}$/, ' | round | int }}');
 
-  const top = workspace.getTopBlocks(true);
-  const when = top.find((b) => b.type === 'ha_when');
-  for (const b of top) if (b !== when) problem(b, 'Dieser Block hängt nirgends dran und wird ignoriert.', 'warning');
+  for (const b of top) if (b !== when && !b.type.startsWith('procedures_def')) problem(b, 'Dieser Block hängt nirgends dran und wird ignoriert.', 'warning');
   if (!when) return {config: null, problems: [{id: null, level: 'error', text: 'Der Startblock fehlt.'}], paths: new Map(), vars: {}};
 
+  const only = when.getInputTargetBlock('COND');
+  // Mehrere mit "und" verbundene Bedingungen stehen in HA einfach untereinander
+  const split = (c) => c.condition === 'and' && !c.alias && c.conditions ? c.conditions.flatMap(split) : [c];
+  const mode = f(when, 'MODE');
+  const extra = {...meta.extra};
+  if (!['queued', 'parallel'].includes(mode)) {
+    delete extra.max;
+    delete extra.max_exceeded;
+  }
   const config = {
     alias,
     description: 'Mit Steckwerk erstellt',
-    mode: f(when, 'MODE'),
+    ...extra,
+    mode,
     triggers: chain(when.getInputTargetBlock('TRIGGERS'), true),
-    conditions: [],
+    conditions: only?.isEnabled() ? split(one(only)) : [],
     actions: chain(when.getInputTargetBlock('DO')),
   };
   if (!config.triggers.length) problem(when, 'Es fehlt ein Auslöser.');
   if (!config.actions.length) problem(when, 'Unter „dann“ fehlt noch eine Aktion.');
   if (vars.size) {
     // Startwert für alle, sonst scheitert das Lesen vor dem ersten Setzen
-    if (config.actions.length) config.actions.unshift({variables: Object.fromEntries([...vars.values()].map((v) => [v, 0]))});
+    const fresh = [...vars].filter(([id]) => !names[id]).map(([, v]) => [v, 0]);
+    if (config.actions.length && fresh.length) config.actions.unshift({variables: Object.fromEntries(fresh)});
     const all = workspace.getAllBlocks(false).filter((b) => b.isEnabled());
     const written = new Set(all.filter((b) => ['variables_set', 'math_change', 'controls_for'].includes(b.type)).map((b) => f(b, 'VAR')));
+    for (const d of top) if (d.type === 'procedures_defnoreturn') d.getVarModels().forEach((m) => written.add(m.getId()));
     for (const b of all) if (b.type === 'variables_get' && !written.has(f(b, 'VAR'))) problem(b, 'Diese Variable wird nirgends gesetzt und ist immer 0.', 'warning');
   }
   return {config, problems, paths: tracePaths(config, ids), vars: Object.fromEntries([...vars].map(([id, v]) => [v, workspace.getVariableMap().getVariableById(id).getName()]))};
@@ -289,25 +372,28 @@ export function generate(workspace, alias) {
 function tracePaths(config, ids) {
   const paths = new Map();
   const add = (path, node) => ids.has(node) && paths.set(path, ids.get(node));
-  const conditions = (list, prefix) => list?.forEach((c, i) => {
+  // YAML-Blöcke dürfen Kurzformen enthalten, dort steht nicht immer eine Liste
+  const conditions = (list, prefix) => Array.isArray(list) && list.forEach((c, i) => {
     add(`${prefix}/${i}`, c);
     conditions(c.conditions, `${prefix}/${i}/conditions`);
   });
-  const actions = (list, prefix) => list?.forEach((a, i) => {
+  const actions = (list, prefix) => Array.isArray(list) && list.forEach((a, i) => {
     const p = `${prefix}/${i}`;
     add(p, a);
     conditions(a.if, `${p}/if/condition`);
     actions(a.then, `${p}/then`);
     actions(a.else, `${p}/else`);
-    a.choose?.forEach((c, k) => {
+    if (Array.isArray(a.choose)) a.choose.forEach((c, k) => {
       conditions(c.conditions, `${p}/choose/${k}/conditions`);
       actions(c.sequence, `${p}/choose/${k}/sequence`);
     });
     actions(a.default, `${p}/default`);
     conditions(a.repeat?.while, `${p}/repeat/while`);
+    conditions(a.repeat?.until, `${p}/repeat/until`);
     actions(a.repeat?.sequence, `${p}/repeat/sequence`);
   });
   config.triggers.forEach((t, i) => add(`trigger/${i}`, t));
+  conditions(config.conditions, 'condition');
   actions(config.actions, 'action');
   return paths;
 }
