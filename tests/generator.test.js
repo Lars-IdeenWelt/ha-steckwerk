@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as Blockly from 'blockly/core';
 import * as De from 'blockly/msg/de';
 import 'blockly/blocks';
-import {defineBlocks, emptyWorkspace, toolbox} from '../src/blocks.js';
+import {defineBlocks, emptyWorkspace, migrate, toolbox} from '../src/blocks.js';
 import {ctx} from '../src/fields.js';
 import {generate, toYaml} from '../src/generator.js';
 
@@ -13,11 +13,14 @@ const block = (type, fields = {}, inputs = {}, extra = {}) => ({type, fields, in
 const seq = (...l) => l.reduceRight((next, b) => next ? {...b, next: {block: next}} : b, null);
 const run = (triggers, actions, more = []) => {
   const ws = new Blockly.Workspace();
-  Blockly.serialization.workspaces.load({blocks: {blocks: [block('ha_when', {MODE: 'single'}, {...(triggers && {TRIGGERS: triggers}), ...(actions && {DO: actions})}), ...more]}}, ws);
+  Blockly.serialization.workspaces.load({variables: [{id: 'x', name: 'Zähler'}], blocks: {blocks: [block('ha_when', {MODE: 'single'}, {...(triggers && {TRIGGERS: triggers}), ...(actions && {DO: actions})}), ...more]}}, ws);
   return generate(ws, 'Test');
 };
 const time = block('ha_t_time');
-const wait = block('ha_a_wait', {VALUE: 5, UNIT: 'seconds'});
+const n = (v) => block('math_number', {NUM: v});
+const wait = block('ha_a_wait', {UNIT: 'seconds'}, {VALUE: n(5)});
+const X = {VAR: {id: 'x'}};
+const x = block('variables_get', X);
 const dark = block('ha_c_sun');
 
 test('leerer Start meldet Fehler', () => {
@@ -27,13 +30,14 @@ test('leerer Start meldet Fehler', () => {
 });
 
 test('jeder Block der Werkzeugleiste lässt sich übersetzen', () => {
-  for (const c of toolbox.contents) for (const {kind, ...b} of c.contents) {
-    const t = c.name === 'Auslöser' ? b : time;
-    const isCond = c.name === 'Bedingungen' || b.type.startsWith('logic_');
-    const a = c.name === 'Auslöser' ? wait : isCond ? block('controls_if', {}, {IF0: b, DO0: wait}) : b;
-    const {config} = run(t, a);
-    assert.ok(config.actions[0], b.type);
-    assert.ok(toYaml(config));
+  for (const c of toolbox.contents) for (const {kind, ...b} of c.contents || []) {
+    const out = new Blockly.Workspace().newBlock(b.type).outputConnection;
+    const isTrigger = c.name === 'Auslöser';
+    const a = isTrigger ? wait : !out ? b : out.getCheck()?.includes('Boolean') ?
+      block('controls_if', {}, {IF0: b, DO0: wait}) : block('variables_set', X, {VALUE: b});
+    const {config} = run(isTrigger ? b : time, a);
+    assert.ok(config.actions.length, b.type);
+    assert.ok(!toYaml(config).includes('undefined'), b.type);
   }
 });
 
@@ -73,4 +77,49 @@ test('unbekanntes Gerät warnt', () => {
   const {problems} = run(block('ha_t_change', {ENTITY: 'light.weg'}), wait);
   ctx.hass = null;
   assert.equal(problems[0].level, 'warning');
+});
+
+const acts = (a) => run(time, a).config.actions.slice(1); // ohne Startwerte
+
+test('Blöcke aus 0.1 ergeben nach der Umstellung dieselbe Automation', () => {
+  const old = {blocks: {blocks: [block('ha_when', {MODE: 'single'}, {TRIGGERS: time, DO: block('controls_if', {}, {IF0: dark, DO0: seq(
+    block('ha_a_light', {ENTITY: 'light.a', VALUE: 60}), block('ha_a_wait', {VALUE: 3, UNIT: 'minutes'}), block('ha_a_notify', {TARGET: 'notify.x', MESSAGE: 'Hallo {{ 1 }}'}))})})]}};
+  const ws = new Blockly.Workspace();
+  Blockly.serialization.workspaces.load(migrate(old), ws);
+  const {config, problems} = generate(ws, 'x');
+  assert.deepEqual(problems, []);
+  assert.deepEqual(config.actions[0].then, [
+    {action: 'light.turn_on', target: {entity_id: 'light.a'}, data: {brightness_pct: 60}},
+    {delay: {minutes: 3}},
+    {action: 'notify.x', data: {message: 'Hallo {{ 1 }}'}},
+  ]);
+  assert.deepEqual(migrate(migrate(old)), migrate(old));
+});
+
+test('Variablen: Name, Startwert, Rechnen', () => {
+  const {config, vars} = run(time, block('math_change', X, {DELTA: n(-2)}));
+  assert.deepEqual(vars, {v_zaehler: 'Zähler'});
+  assert.deepEqual(config.actions, [{variables: {v_zaehler: 0}}, {variables: {v_zaehler: '{{ v_zaehler + (-2) }}'}}]);
+});
+
+test('nie gesetzte Variable warnt', () => {
+  assert.match(run(time, block('ha_a_wait', {}, {VALUE: x})).problems[0].text, /nirgends gesetzt/);
+});
+
+test('Zählschleife: Anzahl und Richtung', () => {
+  const count = (a, b, c) => acts(block('controls_for', X, {FROM: n(a), TO: n(b), BY: n(c), DO: wait}))[0].repeat.count;
+  assert.deepEqual([count(1, 10, 1), count(0, 1, 0.1), count(10, 1, 3), count(5, 5, 1), count(1, 2, 5)], [10, 11, 4, 1, 1]);
+  assert.equal(acts(block('controls_for', X, {FROM: n(1), TO: x, BY: n(1), DO: wait})).length, 2);
+});
+
+test('Vergleich und Variable als Bedingung werden Vorlagen', () => {
+  const c = acts(block('controls_if', {}, {IF0: block('logic_compare', {OP: 'GT'}, {A: x, B: n(3)}), DO0: wait}))[0].if[0];
+  assert.deepEqual(c, {condition: 'template', value_template: '{{ (v_zaehler > 3) }}'});
+});
+
+test('Auslöser unter „dann“ und Werte außerhalb des Bereichs sind Fehler', () => {
+  const bad = run(time, block('controls_if', {}, {IF0: dark, DO0: time}));
+  assert.ok(bad.problems.some((p) => p.level === 'error' && /Auslöser gehören/.test(p.text)));
+  const bright = run(time, block('ha_a_light', {ENTITY: 'light.a'}, {VALUE: n(150)}));
+  assert.ok(bright.problems.some((p) => /zwischen 0 und 100/.test(p.text)));
 });

@@ -22,6 +22,15 @@ const line = (block, ...parts) => {
   for (const p of parts) Array.isArray(p) ? input.appendField(...p) : input.appendField(p);
 };
 
+/** Anschluss für einen Wert: Zahl, Text, Variable oder Rechnung. */
+const slot = (block, before, name, check, after) => {
+  const input = block.appendValueInput(name);
+  if (check) input.setCheck(check);
+  for (const p of before) Array.isArray(p) ? input.appendField(...p) : input.appendField(p);
+  if (after) line(block, ...after);
+  block.setInputsInline(true);
+};
+
 const def = (type, style, check, tooltip, build) => {
   Blockly.Blocks[type] = {
     init() {
@@ -29,6 +38,7 @@ const def = (type, style, check, tooltip, build) => {
       this.setStyle(style);
       this.setTooltip(tooltip);
       if (check === 'Boolean') this.setOutput(true, 'Boolean');
+      else if (check?.output !== undefined) this.setOutput(true, check.output);
       else if (check) {
         this.setPreviousStatement(true, check);
         this.setNextStatement(true, check);
@@ -38,6 +48,7 @@ const def = (type, style, check, tooltip, build) => {
 };
 const trigger = (t, tip, b) => def(t, 'trigger', 'Trigger', tip, b);
 const condition = (t, tip, b) => def(t, 'condition', 'Boolean', tip, b);
+const value = (t, style, type, tip, b) => def(t, style, {output: type}, tip, b);
 const action = (t, style, tip, b) => def(t, style, 'Action', tip, b);
 
 export function defineBlocks() {
@@ -74,13 +85,15 @@ export function defineBlocks() {
   action('ha_a_switch', 'device', 'Schaltet ein Gerät.', (b) =>
     line(b, '🔌 schalte', [entity(SWITCHABLE), 'ENTITY'], [new FieldDropdown([['ein', 'turn_on'], ['aus', 'turn_off'], ['um', 'toggle']]), 'OP']));
   action('ha_a_light', 'device', 'Schaltet ein Licht mit dieser Helligkeit ein.', (b) =>
-    line(b, '💡 schalte', [entity({domains: ['light']}), 'ENTITY'], 'ein mit', [pos(60, 100), 'VALUE'], '% Helligkeit'));
+    slot(b, ['💡 schalte', [entity({domains: ['light']}), 'ENTITY'], 'ein mit'], 'VALUE', 'Number', ['% Helligkeit']));
   action('ha_a_cover', 'device', 'Öffnet, schließt oder stoppt einen Rollladen.', (b) =>
     line(b, '🪟', [new FieldDropdown([['öffne', 'open_cover'], ['schließe', 'close_cover'], ['stoppe', 'stop_cover']]), 'OP'], [entity({domains: ['cover']}), 'ENTITY']));
   action('ha_a_position', 'device', '0 % = geschlossen, 100 % = offen.', (b) =>
-    line(b, '🪟 fahre', [entity({domains: ['cover']}), 'ENTITY'], 'auf', [pos(50, 100), 'VALUE'], '% offen'));
+    slot(b, ['🪟 fahre', [entity({domains: ['cover']}), 'ENTITY'], 'auf'], 'VALUE', 'Number', ['% offen']));
   action('ha_a_climate', 'device', 'Stellt die Zieltemperatur ein.', (b) =>
-    line(b, '🌡️ stelle', [entity({domains: ['climate']}), 'ENTITY'], 'auf', [new FieldNumber(21), 'VALUE'], '°'));
+    slot(b, ['🌡️ stelle', [entity({domains: ['climate']}), 'ENTITY'], 'auf'], 'VALUE', 'Number', ['°']));
+  action('ha_a_set', 'device', 'Schreibt einen Wert in einen Helfer. Helfer behalten ihren Wert dauerhaft, auch nach einem Neustart.', (b) =>
+    slot(b, ['💾 setze Helfer', [entity({domains: ['input_number', 'input_text', 'input_select', 'number', 'text', 'select']}), 'ENTITY'], 'auf'], 'VALUE'));
   action('ha_a_run', 'device', 'Aktiviert eine Szene oder startet ein Skript.', (b) =>
     line(b, '🎬 starte Szene/Skript', [entity({domains: ['scene', 'script']}), 'ENTITY']));
   action('ha_a_action', 'device', 'Führt eine beliebige Home-Assistant-Aktion aus. Daten zum Beispiel: volume_level: 0.3', (b) => {
@@ -88,11 +101,29 @@ export function defineBlocks() {
     line(b, 'Gerät (optional)', [entity(), 'ENTITY'], 'Daten', [new FieldTextInput(''), 'DATA']);
   });
 
-  action('ha_a_wait', 'wait', 'Wartet diese Zeit ab.', (b) => line(b, '⏳ warte', [pos(3), 'VALUE'], [unit(), 'UNIT']));
+  action('ha_a_wait', 'wait', 'Wartet diese Zeit ab.', (b) => slot(b, ['⏳ warte'], 'VALUE', 'Number', [[unit(), 'UNIT']]));
+  action('ha_a_stop', 'wait', 'Beendet diesen Durchlauf sofort. Alles danach wird nicht mehr ausgeführt.', (b) => line(b, '⏹️ Durchlauf beenden'));
   action('ha_a_wait_until', 'wait', 'Wartet, bis der Zustand erreicht ist. Nach der Höchstdauer geht es trotzdem weiter. 0 = unbegrenzt.', (b) =>
     line(b, '⏳ warte bis', [entity(), 'ENTITY'], [state(), 'STATE'], 'ist, höchstens', [pos(0), 'TIMEOUT'], [unit(), 'UNIT']));
   action('ha_a_notify', 'notify', 'Schickt eine Nachricht.', (b) =>
-    line(b, '📱 sende an', [new FieldPick('notify', {value: 'persistent_notification.create'}), 'TARGET'], 'Text', [new FieldTextInput('Hallo!'), 'MESSAGE']));
+    slot(b, ['📱 sende an', [new FieldPick('notify', {value: 'persistent_notification.create'}), 'TARGET'], 'Text'], 'MESSAGE'));
+
+  value('ha_v_number', 'math', 'Number', 'Aktueller Messwert als Zahl. Ist das Gerät nicht verfügbar, ist der Wert 0.', (b) =>
+    line(b, 'Wert von', [entity(NUM), 'ENTITY']));
+  value('ha_v_round', 'math', 'Number', 'Rundet auf so viele Nachkommastellen.', (b) =>
+    slot(b, ['runde'], 'VALUE', 'Number', ['auf', [new FieldNumber(1, 0, 6, 1), 'DIGITS'], 'Stellen']));
+  value('ha_v_minmax', 'math', 'Number', 'Nimmt den kleineren oder größeren der beiden Werte.', (b) => {
+    slot(b, [[new FieldDropdown([['kleinerer Wert von', 'min'], ['größerer Wert von', 'max']]), 'OP']], 'A', 'Number');
+    slot(b, ['und'], 'B', 'Number');
+  });
+  value('ha_v_state', 'text', 'String', 'Aktueller Zustand als Text, so wie Home Assistant ihn speichert, zum Beispiel on oder off.', (b) =>
+    line(b, 'Zustand von', [entity(), 'ENTITY']));
+  value('ha_v_attr', 'text', null, 'Eine Eigenschaft des Geräts, zum Beispiel die Helligkeit eines Lichts.', (b) =>
+    line(b, 'Eigenschaft', [new FieldPick('attribute'), 'ATTR'], 'von', [entity(), 'ENTITY']));
+  value('ha_v_time', 'text', 'String', 'Uhrzeit, Datum oder Wochentag von jetzt.', (b) =>
+    line(b, 'aktuelle(s)', [new FieldDropdown([['Uhrzeit', 'time'], ['Datum', 'date'], ['Stunde', 'hour'], ['Wochentag', 'day']]), 'WHAT']));
+  value('ha_v_trigger', 'text', null, 'Angaben zum Gerät, das ausgelöst hat. Bei Zeit-Auslösern und beim Testlauf leer.', (b) =>
+    line(b, 'Auslöser:', [new FieldDropdown([['neuer Zustand', 'to'], ['alter Zustand', 'from'], ['Name des Geräts', 'name']]), 'WHAT']));
 }
 
 const cat = (name, style, ...items) => ({
@@ -100,29 +131,64 @@ const cat = (name, style, ...items) => ({
   contents: items.map((i) => ({kind: 'block', ...(typeof i === 'string' ? {type: i} : i)})),
 });
 
+const n = (v) => ({shadow: {type: 'math_number', fields: {NUM: v}}});
+const t = (v) => ({shadow: {type: 'text', fields: {TEXT: v}}});
+const b = (type, inputs, more) => ({type, inputs, ...more});
+/** Wird beim Öffnen gefüllt, siehe registerToolboxCategoryCallback in panel.js. */
+export const VARIABLES = 'STECKWERK_VARIABLES';
+
 export const toolbox = {
   kind: 'categoryToolbox',
   contents: [
     cat('Auslöser', 'trigger', 'ha_t_state', 'ha_t_change', 'ha_t_numeric', 'ha_t_time', 'ha_t_interval', 'ha_t_sun', 'ha_t_start'),
-    cat('Logik', 'logic', 'controls_if', {type: 'controls_if', extraState: {hasElse: true}}, 'logic_operation', 'logic_negate'),
+    cat('Logik', 'logic', 'controls_if', {type: 'controls_if', extraState: {hasElse: true}}, 'logic_operation', 'logic_negate', b('logic_compare', {A: n(1), B: n(1)}), 'logic_boolean'),
     cat('Bedingungen', 'condition', 'ha_c_state', 'ha_c_numeric', 'ha_c_sun', 'ha_c_time', 'ha_c_weekday'),
-    cat('Geräte steuern', 'device', 'ha_a_switch', 'ha_a_light', 'ha_a_cover', 'ha_a_position', 'ha_a_climate', 'ha_a_run', 'ha_a_action'),
-    cat('Warten', 'wait', 'ha_a_wait', 'ha_a_wait_until'),
-    cat('Nachrichten', 'notify', 'ha_a_notify'),
+    cat('Geräte steuern', 'device', 'ha_a_switch', b('ha_a_light', {VALUE: n(60)}), 'ha_a_cover', b('ha_a_position', {VALUE: n(50)}), b('ha_a_climate', {VALUE: n(21)}), b('ha_a_set', {VALUE: n(0)}), 'ha_a_run', 'ha_a_action'),
+    cat('Warten', 'wait', b('ha_a_wait', {VALUE: n(3)}), 'ha_a_wait_until', 'ha_a_stop'),
+    cat('Schleifen', 'loop', b('controls_repeat_ext', {TIMES: n(3)}), 'controls_whileUntil', b('controls_for', {FROM: n(1), TO: n(10), BY: n(1)})),
+    cat('Nachrichten', 'notify', b('ha_a_notify', {MESSAGE: t('Hallo!')})),
+    cat('Werte & Rechnen', 'math', 'math_number', 'ha_v_number', b('math_arithmetic', {A: n(1), B: n(1)}), b('ha_v_round', {VALUE: n(3.14)}), b('ha_v_minmax', {A: n(1), B: n(2)}), b('math_random_int', {FROM: n(1), TO: n(100)})),
+    cat('Text', 'text', 'text', 'text_join', 'ha_v_state', 'ha_v_attr', 'ha_v_time', 'ha_v_trigger'),
+    {kind: 'category', name: 'Variablen', categorystyle: 'variable_category', custom: VARIABLES},
   ],
 };
+
+/** Felder aus Version 0.1, die jetzt Anschlüsse sind. */
+const MOVED = {
+  ha_a_light: ['VALUE', n], ha_a_position: ['VALUE', n], ha_a_climate: ['VALUE', n], ha_a_wait: ['VALUE', n],
+  ha_a_notify: ['MESSAGE', t],
+};
+
+/** Bringt gespeicherte Blöcke aus Version 0.1 auf den aktuellen Aufbau. */
+export function migrate(workspace) {
+  const ws = structuredClone(workspace);
+  const walk = (block) => {
+    if (!block) return;
+    const [name, make] = MOVED[block.type] || [];
+    if (name && block.fields && name in block.fields) {
+      block.inputs = {...block.inputs, [name]: make(block.fields[name])};
+      delete block.fields[name];
+    }
+    for (const c of [...Object.values(block.inputs || {}), block.next || {}]) {
+      walk(c.block);
+      walk(c.shadow);
+    }
+  };
+  ws.blocks?.blocks?.forEach(walk);
+  return ws;
+}
 
 export const emptyWorkspace = () => ({
   blocks: {languageVersion: 0, blocks: [{type: 'ha_when', x: 30, y: 30, deletable: false}]},
 });
 
-const COLOURS = {trigger: '#b86e00', condition: '#00796b', device: '#1976d2', wait: '#6d4cc2', notify: '#c2185b', logic: '#4f6d9c'};
+const COLOURS = {trigger: '#b86e00', condition: '#00796b', device: '#1976d2', wait: '#6d4cc2', notify: '#c2185b', logic: '#4f6d9c', loop: '#4a7a24', math: '#4757b2', text: '#00737d', variable: '#a0425f'};
 export const makeTheme = (dark) => Blockly.Theme.defineTheme(`ha_${dark ? 'dark' : 'light'}`, {
   name: `ha_${dark ? 'dark' : 'light'}`,
   base: Blockly.Themes.Classic,
   blockStyles: {
     ...Object.fromEntries(Object.entries(COLOURS).map(([k, c]) => [k, {colourPrimary: c}])),
-    logic_blocks: {colourPrimary: COLOURS.logic},
+    ...Object.fromEntries(['logic', 'loop', 'math', 'text', 'variable'].map((k) => [`${k}_blocks`, {colourPrimary: COLOURS[k]}])),
   },
   categoryStyles: Object.fromEntries(Object.entries(COLOURS).map(([k, c]) => [`${k}_category`, {colour: c}])),
   fontStyle: {family: 'Roboto, "Segoe UI", system-ui, sans-serif', size: 11.5},

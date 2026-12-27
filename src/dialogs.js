@@ -38,6 +38,22 @@ export const confirmDialog = (title, text, yes, no = 'Abbrechen') => new Promise
   ], (r) => resolve(r === true));
 });
 
+export const promptDialog = (title, value, yes = 'OK') => new Promise((resolve) => {
+  const input = el('input', {type: 'text', value, maxLength: 60, onkeydown: (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    dlg.finish(input.value);
+  }});
+  const dlg = open([
+    el('h2', {textContent: title}),
+    input,
+    el('div', {className: 'be-buttons'},
+      el('button', {textContent: 'Abbrechen', onclick: () => dlg.close()}),
+      el('button', {textContent: yes, className: 'primary', onclick: () => dlg.finish(input.value)})),
+  ], resolve);
+  input.select();
+});
+
 const MAX = 100;
 
 export const pick = ({title, items, custom, value}) => new Promise((resolve) => {

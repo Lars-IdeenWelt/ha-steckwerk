@@ -62,6 +62,14 @@ const KINDS = {
     label: (v, f) => stateLabel(f.entityId(), v),
     items: (o, f) => statesFor(f.entityId()).map((v) => ({value: v, label: stateLabel(f.entityId(), v), sub: v})),
   },
+  attribute: {
+    title: 'Eigenschaft auswählen',
+    empty: 'Eigenschaft',
+    custom: true,
+    label: (v) => v,
+    items: (o, f) => Object.entries(ctx.hass.states[f.entityId()]?.attributes || {})
+      .map(([k, v]) => ({value: k, label: k, right: typeof v === 'object' ? '' : String(v).slice(0, 40)})),
+  },
   notify: {
     title: 'Empfänger auswählen',
     empty: 'Empfänger wählen',

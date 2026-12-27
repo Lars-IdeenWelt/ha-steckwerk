@@ -7,6 +7,8 @@ const TURN = ['light', 'switch', 'input_boolean', 'fan', 'humidifier', 'siren', 
 /** Übersetzt die Blöcke in eine Home-Assistant-Automation und sammelt Probleme. */
 export function generate(workspace, alias) {
   const problems = [];
+  const ids = new WeakMap(); // erzeugter Schritt -> Block, für die Ablaufanzeige
+  const vars = new Map(); // Blockly-Variable -> Name im YAML
   const problem = (block, text, level = 'error') => problems.push({id: block.id, text, level});
 
   const f = (b, name) => b.getFieldValue(name);
@@ -29,10 +31,93 @@ export function generate(workspace, alias) {
   const forDur = (b) => num(b, 'FOR') > 0 ? {for: dur(b, 'FOR')} : {};
   const call = (action, entity_id, data) => ({action, ...(entity_id && {target: {entity_id}}), ...(data && {data})});
 
+  /** Eindeutiger, in Vorlagen erlaubter Name. "v_" verhindert Konflikte mit states, now … */
+  const variable = (b) => {
+    const model = b.getField('VAR').getVariable();
+    if (!vars.has(model.getId())) {
+      const base = `v_${model.getName().toLowerCase().replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')}`;
+      let name = base;
+      for (let i = 2; [...vars.values()].includes(name); i++) name = `${base}_${i}`;
+      vars.set(model.getId(), name);
+    }
+    return vars.get(model.getId());
+  };
+
+  const text = JSON.stringify;
+  const literal = (v) => v < 0 ? `(${v})` : String(v);
+  /** Ausdruck für Home-Assistant-Vorlagen (ohne geschweifte Klammern). */
+  const expr = (parent, name, number = false) => {
+    const b = parent.getInputTargetBlock(name);
+    if (!b?.isEnabled()) {
+      problem(parent, 'Hier fehlt ein Wert.');
+      return '0';
+    }
+    const e = asExpr[b.type](b);
+    return number && ['ha_v_attr', 'ha_v_trigger'].includes(b.type) ? `(${e} | float(0))` : e;
+  };
+  /** Feste Werte direkt, alles andere als Vorlage. */
+  const val = (parent, name, {min = -Infinity, max = Infinity, number = true} = {}) => {
+    const b = parent.getInputTargetBlock(name);
+    if (b?.isEnabled() && b.type === 'text') return f(b, 'TEXT');
+    if (b?.isEnabled() && b.type === 'math_number') {
+      const v = num(b, 'NUM');
+      if (v < min || v > max) problem(parent, max === Infinity ? `Der Wert darf nicht kleiner als ${min} sein.` : `Der Wert muss zwischen ${min} und ${max} liegen.`);
+      return v;
+    }
+    return `{{ ${expr(parent, name, number)} }}`;
+  };
+  const OPS = {ADD: '+', MINUS: '-', MULTIPLY: '*', DIVIDE: '/', POWER: '**', EQ: '==', NEQ: '!=', LT: '<', LTE: '<=', GT: '>', GTE: '>='};
+  const trig = (part, attr) => `(trigger.${part}.${attr} if trigger.${part} is defined and trigger.${part} else "")`;
+  const asExpr = {
+    math_number: (b) => literal(num(b, 'NUM')),
+    text: (b) => text(f(b, 'TEXT')),
+    logic_boolean: (b) => f(b, 'BOOL') === 'TRUE' ? 'true' : 'false',
+    variables_get: (b) => variable(b),
+    text_join: (b) => {
+      const parts = b.inputList.filter((i) => /^ADD\d+$/.test(i.name)).map((i) => expr(b, i.name));
+      return parts.length ? `(${['""', ...parts].join(' ~ ')})` : '""';
+    },
+    math_arithmetic: (b) => `(${expr(b, 'A', true)} ${OPS[f(b, 'OP')]} ${expr(b, 'B', true)})`,
+    math_random_int: (b) => `(range(${expr(b, 'FROM', true)} | int, ${expr(b, 'TO', true)} | int + 1) | random)`,
+    ha_v_number: (b) => `(states(${text(ent(b))}) | float(0))`,
+    ha_v_round: (b) => `(${expr(b, 'VALUE', true)} | round(${f(b, 'DIGITS')}))`,
+    ha_v_minmax: (b) => `([${expr(b, 'A', true)}, ${expr(b, 'B', true)}] | ${f(b, 'OP')})`,
+    ha_v_state: (b) => `states(${text(ent(b))})`,
+    ha_v_attr: (b) => {
+      if (!f(b, 'ATTR')) problem(b, 'Es ist noch keine Eigenschaft ausgewählt.');
+      return `state_attr(${text(ent(b))}, ${text(f(b, 'ATTR'))})`;
+    },
+    ha_v_time: (b) => ({
+      time: 'now().strftime("%H:%M")', date: 'now().strftime("%d.%m.%Y")', hour: 'now().hour',
+      day: '["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"][now().weekday()]',
+    })[f(b, 'WHAT')],
+    ha_v_trigger: (b) => ({to: trig('to_state', 'state'), from: trig('from_state', 'state'), name: trig('to_state', 'name')})[f(b, 'WHAT')],
+
+    logic_compare: (b) => `(${expr(b, 'A')} ${OPS[f(b, 'OP')]} ${expr(b, 'B')})`,
+    logic_operation: (b) => `(${expr(b, 'A')} ${f(b, 'OP').toLowerCase()} ${expr(b, 'B')})`,
+    logic_negate: (b) => `(not ${expr(b, 'BOOL')})`,
+    ha_c_state: (b) => `(${f(b, 'OP') === 'not' ? 'not ' : ''}is_state(${text(ent(b))}, ${text(st(b))}))`,
+    ha_c_numeric: (b) => {
+      const e = `states(${text(ent(b))})`;
+      return `(${e} | is_number and ${e} | float(0) ${f(b, 'OP') === 'below' ? '<' : '>'} ${literal(num(b, 'VALUE'))})`;
+    },
+    ha_c_sun: (b) => `is_state("sun.sun", ${text(f(b, 'STATE'))})`,
+    ha_c_time: (b) => {
+      const [a, z] = [f(b, 'AFTER'), f(b, 'BEFORE')];
+      const now = 'now().strftime("%H:%M")';
+      return `(${now} >= ${text(a)} ${a < z ? 'and' : 'or'} ${now} < ${text(z)})`;
+    },
+    ha_c_weekday: (b) => `(now().isoweekday() in [${DAYS.map(([, d], i) => f(b, d) === 'TRUE' ? i + 1 : 0).filter(Boolean)}])`,
+  };
+
   /** Untereinander hängende Blöcke; deaktivierte werden übersprungen. */
-  const chain = (b) => {
+  const chain = (b, triggers = false) => {
     const out = [];
-    for (; b; b = b.getNextBlock()) if (b.isEnabled()) out.push(one(b));
+    for (; b; b = b.getNextBlock()) {
+      if (!b.isEnabled()) continue;
+      if (b.type.startsWith('ha_t_') === triggers) out.push(...[one(b)].flat());
+      else problem(b, triggers ? 'Hier oben sind nur Auslöser erlaubt.' : 'Auslöser gehören nach oben unter „Wenn eines davon passiert“.');
+    }
     return out;
   };
   const cond = (parent, name) => {
@@ -40,6 +125,12 @@ export function generate(workspace, alias) {
     if (b?.isEnabled()) return one(b);
     problem(parent, 'Hier fehlt eine Bedingung.');
     return {condition: 'and', conditions: []};
+  };
+
+  const loop = (b, repeat) => {
+    const sequence = chain(b.getInputTargetBlock('DO'));
+    if (!sequence.length) problem(b, 'In dieser Schleife passiert nichts.', 'warning');
+    return {repeat: {...repeat, sequence}};
   };
 
   const make = {
@@ -71,6 +162,40 @@ export function generate(workspace, alias) {
     logic_operation: (b) => ({condition: f(b, 'OP').toLowerCase(), conditions: [cond(b, 'A'), cond(b, 'B')]}),
     logic_negate: (b) => ({condition: 'not', conditions: [cond(b, 'BOOL')]}),
 
+    variables_set: (b) => ({variables: {[variable(b)]: val(b, 'VALUE', {number: false})}}),
+    math_change: (b) => ({variables: {[variable(b)]: `{{ ${variable(b)} + ${expr(b, 'DELTA', true)} }}`}}),
+
+    controls_repeat_ext: (b) => loop(b, {count: val(b, 'TIMES', {min: 0})}),
+    controls_whileUntil: (b) => {
+      const c = cond(b, 'BOOL');
+      const inner = b.getInputTargetBlock('DO')?.getDescendants(false) || [];
+      if (!inner.some((x) => x.isEnabled() && ['ha_a_wait', 'ha_a_wait_until', 'variables_set', 'math_change'].includes(x.type))) {
+        problem(b, 'Ohne „warte“ läuft diese Schleife ungebremst. Home Assistant bricht sie nach 10.000 Runden ab.', 'warning');
+      }
+      return loop(b, {while: [f(b, 'MODE') === 'UNTIL' ? {condition: 'not', conditions: [c]} : c]});
+    },
+    controls_for: (b) => {
+      const v = variable(b);
+      const [from, to, by] = ['FROM', 'TO', 'BY'].map((k) => b.getInputTargetBlock(k));
+      if ([from, to, by].every((x) => x?.type === 'math_number' && x.isEnabled())) {
+        const [a, z, s] = [from, to, by].map((x) => num(x, 'NUM'));
+        if (!s) problem(b, 'Die Schrittweite darf nicht 0 sein.');
+        const step = z >= a ? Math.abs(s) : -Math.abs(s);
+        const r = loop(b, {count: Math.floor((z - a) / (step || 1) + 1e-9) + 1});
+        r.repeat.sequence.unshift({variables: {[v]: `{{ ${literal(a)} + (repeat.index - 1) * ${literal(step)} }}`}});
+        return r;
+      }
+      // Grenzen einmal vorab berechnen: Die Schleife könnte Variablen darin ändern
+      const r = loop(b, {count: `{{ ((loop_${v}_bis - loop_${v}_von) / loop_${v}_schritt) | round(6) | int + 1 }}`});
+      r.repeat.sequence.unshift({variables: {[v]: `{{ loop_${v}_von + (repeat.index - 1) * loop_${v}_schritt }}`}});
+      ids.set(r, b.id);
+      return [{variables: {
+        [`loop_${v}_von`]: `{{ ${expr(b, 'FROM', true)} }}`,
+        [`loop_${v}_bis`]: `{{ ${expr(b, 'TO', true)} }}`,
+        [`loop_${v}_schritt`]: `{{ (${expr(b, 'BY', true)} | abs) * (1 if loop_${v}_bis >= loop_${v}_von else -1) }}`,
+      }}, r];
+    },
+
     controls_if: (b) => {
       const branches = [];
       for (let i = 0; b.getInput(`IF${i}`); i++) branches.push([cond(b, `IF${i}`), chain(b.getInputTargetBlock(`DO${i}`))]);
@@ -83,10 +208,16 @@ export function generate(workspace, alias) {
       const id = ent(b);
       return call(`${TURN.includes(domainOf(id)) ? domainOf(id) : 'homeassistant'}.${f(b, 'OP')}`, id);
     },
-    ha_a_light: (b) => call('light.turn_on', ent(b), {brightness_pct: num(b, 'VALUE')}),
+    ha_a_light: (b) => call('light.turn_on', ent(b), {brightness_pct: val(b, 'VALUE', {min: 0, max: 100})}),
     ha_a_cover: (b) => call(`cover.${f(b, 'OP')}`, ent(b)),
-    ha_a_position: (b) => call('cover.set_cover_position', ent(b), {position: Math.round(num(b, 'VALUE'))}),
-    ha_a_climate: (b) => call('climate.set_temperature', ent(b), {temperature: num(b, 'VALUE')}),
+    ha_a_position: (b) => call('cover.set_cover_position', ent(b), {position: position(val(b, 'VALUE', {min: 0, max: 100}))}),
+    ha_a_climate: (b) => call('climate.set_temperature', ent(b), {temperature: val(b, 'VALUE')}),
+    ha_a_set: (b) => {
+      const id = ent(b);
+      const d = domainOf(id);
+      const [service, key] = d.endsWith('select') ? ['select_option', 'option'] : ['set_value', 'value'];
+      return call(`${d || 'input_number'}.${service}`, id, {[key]: val(b, 'VALUE', {number: d.endsWith('number')})});
+    },
     ha_a_run: (b) => {
       const id = ent(b);
       return call(`${domainOf(id) || 'script'}.turn_on`, id);
@@ -107,37 +238,78 @@ export function generate(workspace, alias) {
       }
       return call(f(b, 'ACTION'), id, data);
     },
-    ha_a_wait: (b) => ({delay: dur(b, 'VALUE')}),
+    ha_a_wait: (b) => ({delay: {[f(b, 'UNIT')]: val(b, 'VALUE', {min: 0})}}),
+    ha_a_stop: () => ({stop: 'Beendet durch Steckwerk'}),
     ha_a_wait_until: (b) => ({
       wait_template: `{{ is_state(${JSON.stringify(ent(b))}, ${JSON.stringify(st(b))}) }}`,
       ...(num(b, 'TIMEOUT') > 0 && {timeout: dur(b, 'TIMEOUT')}),
     }),
     ha_a_notify: (b) => {
       const target = f(b, 'TARGET');
-      const message = f(b, 'MESSAGE');
+      const message = String(val(b, 'MESSAGE', {number: false}));
       if (!target) problem(b, 'Es ist noch kein Empfänger ausgewählt.');
       if (!message.trim()) problem(b, 'Der Nachrichtentext ist leer.');
       return target.startsWith('entity:') ? call('notify.send_message', target.slice(7), {message}) : call(target, null, {message});
     },
   };
-  const one = (b) => make[b.type](b);
+  const one = (b) => {
+    // Vergleiche, Variablen und Ähnliches gibt es als Bedingung nur in Vorlagenform
+    const step = make[b.type] ? make[b.type](b) : {condition: 'template', value_template: `{{ ${asExpr[b.type](b)} }}`};
+    for (const s of [step].flat()) ids.set(s, b.id);
+    return step;
+  };
+  const position = (v) => typeof v === 'number' ? Math.round(v) : v.replace(/ }}$/, ' | round | int }}');
 
   const top = workspace.getTopBlocks(true);
   const when = top.find((b) => b.type === 'ha_when');
   for (const b of top) if (b !== when) problem(b, 'Dieser Block hängt nirgends dran und wird ignoriert.', 'warning');
-  if (!when) return {config: null, problems: [{id: null, level: 'error', text: 'Der Startblock fehlt.'}]};
+  if (!when) return {config: null, problems: [{id: null, level: 'error', text: 'Der Startblock fehlt.'}], paths: new Map(), vars: {}};
 
   const config = {
     alias,
     description: 'Mit Steckwerk erstellt',
     mode: f(when, 'MODE'),
-    triggers: chain(when.getInputTargetBlock('TRIGGERS')),
+    triggers: chain(when.getInputTargetBlock('TRIGGERS'), true),
     conditions: [],
     actions: chain(when.getInputTargetBlock('DO')),
   };
   if (!config.triggers.length) problem(when, 'Es fehlt ein Auslöser.');
   if (!config.actions.length) problem(when, 'Unter „dann“ fehlt noch eine Aktion.');
-  return {config, problems};
+  if (vars.size) {
+    // Startwert für alle, sonst scheitert das Lesen vor dem ersten Setzen
+    if (config.actions.length) config.actions.unshift({variables: Object.fromEntries([...vars.values()].map((v) => [v, 0]))});
+    const all = workspace.getAllBlocks(false).filter((b) => b.isEnabled());
+    const written = new Set(all.filter((b) => ['variables_set', 'math_change', 'controls_for'].includes(b.type)).map((b) => f(b, 'VAR')));
+    for (const b of all) if (b.type === 'variables_get' && !written.has(f(b, 'VAR'))) problem(b, 'Diese Variable wird nirgends gesetzt und ist immer 0.', 'warning');
+  }
+  return {config, problems, paths: tracePaths(config, ids), vars: Object.fromEntries([...vars].map(([id, v]) => [v, workspace.getVariableMap().getVariableById(id).getName()]))};
+}
+
+/** Ordnet die Pfade, unter denen Home Assistant Abläufe aufzeichnet, den Blöcken zu. */
+function tracePaths(config, ids) {
+  const paths = new Map();
+  const add = (path, node) => ids.has(node) && paths.set(path, ids.get(node));
+  const conditions = (list, prefix) => list?.forEach((c, i) => {
+    add(`${prefix}/${i}`, c);
+    conditions(c.conditions, `${prefix}/${i}/conditions`);
+  });
+  const actions = (list, prefix) => list?.forEach((a, i) => {
+    const p = `${prefix}/${i}`;
+    add(p, a);
+    conditions(a.if, `${p}/if/condition`);
+    actions(a.then, `${p}/then`);
+    actions(a.else, `${p}/else`);
+    a.choose?.forEach((c, k) => {
+      conditions(c.conditions, `${p}/choose/${k}/conditions`);
+      actions(c.sequence, `${p}/choose/${k}/sequence`);
+    });
+    actions(a.default, `${p}/default`);
+    conditions(a.repeat?.while, `${p}/repeat/while`);
+    actions(a.repeat?.sequence, `${p}/repeat/sequence`);
+  });
+  config.triggers.forEach((t, i) => add(`trigger/${i}`, t));
+  actions(config.actions, 'action');
+  return paths;
 }
 
 export const toYaml = (config) => yaml.dump(config, {lineWidth: -1, noRefs: true});
